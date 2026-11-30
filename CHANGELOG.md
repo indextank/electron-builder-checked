@@ -2,6 +2,12 @@
 
 本项目遵循语义化版本；版本号以 package.json 的 version 为唯一来源。
 
+## [1.0.4] - 2026-11-30
+
+### Fixed
+
+- fix: release commits trigger the release pipeline
+
 ## [1.0.3] - 2026-11-30
 
 - 维护性变更与内部改进
