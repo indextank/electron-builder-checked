@@ -2,6 +2,12 @@
 
 本项目遵循语义化版本；版本号以 package.json 的 version 为唯一来源。
 
+## [1.0.2] - 2026-11-30
+
+### Fixed
+
+- fix: avoid duplicating changelog header on release
+
 ## [1.0.1] - 2026-11-30
 
 ### Other
