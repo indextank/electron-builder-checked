@@ -1,0 +1,338 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "package.h"
+#include "util.h"
+#include "resource.h"
+#include "inno.h"
+
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <cctype>
+#include <algorithm>
+
+// ---------------------------------------------------------------------------
+// detection / extraction
+// ---------------------------------------------------------------------------
+
+static bool LooksLikeInstalledElectronApp(const std::wstring& exePath) {
+    std::wstring dir = ParentDir(exePath);
+    return FileExists(JoinPath(dir, L"resources\\app.asar")) ||
+           DirExists(JoinPath(dir, L"resources\\app")) ||
+           FileExists(JoinPath(dir, L"LICENSE.electron.txt"));
+}
+
+static bool LooksElectronInno(const std::vector<InnoEngine::File>& files) {
+    bool runtime = false, resources = false;
+    for (const auto& file : files) {
+        if (file.relPath.empty()) continue;
+        std::wstring p = file.relPath;
+        for (auto& c : p) c = (wchar_t)towlower(c);
+        if (p == L"resources\\app.asar" || p == L"resources\\electron.asar" ||
+            p == L"license.electron.txt" || p.find(L"resources\\app.asar.unpacked\\") == 0)
+            return true;
+        if (p == L"resources\\app\\package.json" || p.find(L"resources\\app\\") == 0) resources = true;
+        if (p == L"ffmpeg.dll" || p == L"resources.pak" || p == L"icudtl.dat" ||
+            p == L"v8_context_snapshot.bin") runtime = true;
+        if (runtime && resources) return true;
+    }
+    return false;
+}
+
+bool InspectExtracted(const std::wstring& dir, PackageInfo& info) {
+    info.isElectron = FileExists(JoinPath(dir, L"resources\\app.asar")) ||
+                      DirExists(JoinPath(dir, L"resources\\app")) ||
+                      FileExists(JoinPath(dir, L"LICENSE.electron.txt")) ||
+                      FileExists(JoinPath(dir, L"resources\\electron.asar"));
+    if (!info.isElectron) return false;
+
+    // Electron runtime version ("version" text file at app root)
+    std::wstring verFile = JoinPath(dir, L"version");
+    if (FileExists(verFile)) {
+        HANDLE h = CreateFileW(FixLongPath(verFile).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            char buf[64] = {};
+            DWORD read = 0;
+            ReadFile(h, buf, sizeof(buf) - 1, &read, nullptr);
+            CloseHandle(h);
+            std::string s(buf, read);
+            while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+            info.electronVersion = U82W(s);
+        }
+    }
+
+    // Application version/name from resources/app.asar or resources/app/package.json
+    std::wstring asar = JoinPath(dir, L"resources\\app.asar");
+    std::wstring plain = JoinPath(dir, L"resources\\app\\package.json");
+    std::string pkgJson;
+    if (FileExists(plain)) {
+        HANDLE h = CreateFileW(FixLongPath(plain).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD size = GetFileSize(h, nullptr);
+            if (size != INVALID_FILE_SIZE && size < 8 * 1024 * 1024) {
+                pkgJson.resize(size);
+                DWORD read = 0;
+                ReadFile(h, &pkgJson[0], size, &read, nullptr);
+                pkgJson.resize(read);
+            }
+            CloseHandle(h);
+        }
+    } else if (FileExists(asar)) {
+        HANDLE h = CreateFileW(FixLongPath(asar).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            unsigned char hdr[16] = {};
+            DWORD read = 0;
+            if (ReadFile(h, hdr, 16, &read, nullptr) && read == 16) {
+                uint32_t jsonSize = (uint32_t)hdr[12] | ((uint32_t)hdr[13] << 8) |
+                                    ((uint32_t)hdr[14] << 16) | ((uint32_t)hdr[15] << 24);
+                if (jsonSize > 0 && jsonSize < 64u * 1024 * 1024) {
+                    std::string header(jsonSize, '\0');
+                    if (ReadFile(h, &header[0], jsonSize, &read, nullptr) && read == jsonSize) {
+                        std::string key = "\"package.json\"";
+                        size_t k = header.find(key);
+                        if (k != std::string::npos) {
+                            size_t objEnd = header.find('}', k);
+                            std::string obj = header.substr(k, (objEnd == std::string::npos) ? 800 : objEnd - k);
+                            size_t offPos = obj.find("\"offset\":\"");
+                            size_t sizePos = obj.find("\"size\":");
+                            uint64_t offset = 0;
+                            uint64_t size = 0;
+                            if (offPos != std::string::npos)
+                                offset = strtoull(obj.c_str() + offPos + 10, nullptr, 10);
+                            if (sizePos != std::string::npos)
+                                size = strtoull(obj.c_str() + sizePos + 7, nullptr, 10);
+                            uint64_t base = 16ull + jsonSize;
+                            if (base % 4) base += 4 - (base % 4);
+                            if (size > 0 && size < 8 * 1024 * 1024) {
+                                LARGE_INTEGER pos{};
+                                pos.QuadPart = (LONGLONG)(base + offset);
+                                if (SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
+                                    pkgJson.resize((size_t)size);
+                                    if (ReadFile(h, &pkgJson[0], (DWORD)size, &read, nullptr))
+                                        pkgJson.resize(read);
+                                    else
+                                        pkgJson.clear();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CloseHandle(h);
+        }
+    }
+
+    auto extractJsonString = [](const std::string& json, const char* key) -> std::string {
+        std::string needle = std::string("\"") + key + "\"";
+        size_t p = json.find(needle);
+        if (p == std::string::npos) return std::string();
+        p = json.find(':', p + needle.size());
+        if (p == std::string::npos) return std::string();
+        ++p;
+        while (p < json.size() && isspace((unsigned char)json[p])) ++p;
+        if (p >= json.size() || json[p] != '"') return std::string();
+        size_t e = json.find('"', p + 1);
+        if (e == std::string::npos) return std::string();
+        return json.substr(p + 1, e - p - 1);
+    };
+    if (!pkgJson.empty()) {
+        info.appVersion = U82W(extractJsonString(pkgJson, "version"));
+        std::wstring name = U82W(extractJsonString(pkgJson, "productName"));
+        if (name.empty()) name = U82W(extractJsonString(pkgJson, "name"));
+        info.appName = name;
+    }
+    return true;
+}
+
+bool InspectInput(const std::wstring& input, SevenZipEngine* z7, PackageInfo& info,
+                  const std::function<void(const std::wstring&)>& log) {
+    info = PackageInfo();
+    if (input.empty()) { info.error = L"Input path is empty"; return false; }
+    if (DirExists(input)) {
+        info.kind = L"directory";
+        info.isInstalledApp = true;
+        if (InspectExtracted(input, info)) {
+            info.kind = L"unpacked Electron app directory";
+            if (log) log(L"Electron app directory detected; app " + info.appVersion +
+                         L", Electron " + info.electronVersion);
+            return true;
+        }
+        info.error = L"No Electron markers found in the directory";
+        return false;
+    }
+    if (!FileExists(input)) { info.error = L"File not found: " + input; return false; }
+
+    if (LooksLikeInstalledElectronApp(input)) {
+        info.isInstalledApp = true;
+        info.kind = L"installed Electron app";
+        std::wstring dir = ParentDir(input);
+        InspectExtracted(dir, info);
+        if (log) log(L"Installed Electron app detected; app " + info.appVersion +
+                     L", Electron " + info.electronVersion);
+        return true;
+    }
+
+    if (!z7) { info.error = L"7z engine is not ready"; return false; }
+    DetectInfo di;
+    if (!z7->Detect(input, di)) {
+        // 7-Zip has no Inno Setup handler; recognise and parse it ourselves.
+        InnoEngine inno;
+        std::wstring innoError;
+        if (inno.Open(input, z7, log, innoError)) {
+            const InnoEngine::Info& ii = inno.GetInfo();
+            info.isArchive = true;
+            info.handler = L"Inno Setup";
+            info.items = ii.fileCount;
+            info.kind = ii.supported ? L"Inno Setup installer (extractable)" : L"Inno Setup installer (unsupported)";
+            info.isElectron = LooksElectronInno(inno.Files());
+            info.appName = ii.appName.empty() ? ii.appVerName : ii.appName;
+            info.appVersion = ii.appVersion;
+            if (log) {
+                log(L"Archive: " + info.kind + L", data version " + ii.version +
+                    L", items " + std::to_wstring(info.items) +
+                    (info.isElectron ? L", contains Electron payload" : L""));
+                if (!ii.note.empty()) log(ii.note);
+            }
+            return true;
+        }
+        info.error = L"无法作为 7z / NSIS / Inno Setup 归档打开";
+        if (!di.error.empty() && !innoError.empty()) info.error += L"（" + innoError + L"）";
+        return false;
+    }
+    info.isArchive = true;
+    info.handler = di.handlerName;
+    info.items = di.items;
+    info.isElectron = di.looksElectron;
+    if (di.handler7z) info.kind = L"7z archive (extractable)";
+    else if (di.nsisWrapper) info.kind = L"electron-builder NSIS installer";
+    else info.kind = L"unknown archive";
+    if (log) {
+        log(L"Archive: " + info.kind + L", handler " + info.handler +
+            L", items " + std::to_wstring(info.items) +
+            (info.isElectron ? L", contains Electron payload" : L""));
+    }
+    return true;
+}
+
+bool ExtractPackage(const std::wstring& input, const std::wstring& outDir, int engineChoice,
+                    SevenZipEngine* z7, Cli7zaEngine* zcli,
+                    const std::function<void(const std::wstring&)>& log,
+                    const std::function<void(int)>& progress, std::wstring& error) {
+    if (!FileExists(input)) { error = L"File not found: " + input; return false; }
+    if (!MakeDirs(outDir)) { error = L"Cannot create output directory: " + outDir; return false; }
+
+    auto report = [&](uint64_t done, uint64_t total) {
+        if (progress && total) progress((int)((done * 100) / total));
+    };
+
+    if (InnoEngine::Sniff(input)) {
+        if (!z7 || !z7->IsLoaded()) { error = L"7z.dll engine is not loaded"; return false; }
+        if (engineChoice == 1 && log)
+            log(L"7za.exe does not support Inno Setup; using the built-in Inno Setup engine.");
+        InnoEngine inno;
+        if (!inno.Open(input, z7, log, error)) {
+            if (error.empty()) error = L"无法识别 Inno Setup 安装包头部";
+            return false;
+        }
+        if (!inno.GetInfo().supported) {
+            error = inno.GetInfo().note.empty() ? L"该 Inno Setup 安装包不受支持" : inno.GetInfo().note;
+            return false;
+        }
+        if (log) log(L"Using in-process Inno Setup engine...");
+        if (!inno.Extract(outDir, log, progress, error)) return false;
+        if (progress) progress(100);
+        return true;
+    }
+
+    if (engineChoice == 1 && zcli) {
+        if (log) log(L"Using external 7za.exe engine (large-file mode)...");
+        if (zcli->Extract(input, outDir, log, error)) {
+            if (progress) progress(100);
+            return true;
+        }
+        if (log) log(L"7za.exe failed, falling back to 7z.dll: " + error);
+    }
+
+    if (!z7 || !z7->IsLoaded()) { error = L"7z.dll engine is not loaded"; return false; }
+    if (log) log(L"Using in-process 7z.dll engine...");
+    if (!z7->ExtractAppPayload(input, outDir, report, error)) return false;
+    if (progress) progress(100);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// apply
+// ---------------------------------------------------------------------------
+
+bool ApplyExtracted(const std::wstring& extractedDir, const std::wstring& targetDir,
+                    bool allowNoShim, bool backup,
+                    const std::function<void(const std::wstring&)>& log,
+                    const std::function<void(int)>& progress,
+                    std::wstring& error, const ApplyPhaseFn& phase) {
+    if (!DirExists(extractedDir)) { error = L"Extract directory not found: " + extractedDir; return false; }
+    if (!DirExists(targetDir)) { error = L"Portable target not found: " + targetDir; return false; }
+
+    bool shim = FileExists(JoinPath(targetDir, L"version.dll"));
+    if (!shim && !allowNoShim) {
+        error = L"Target directory has no version.dll (not a portable install). Use --force to override.";
+        return false;
+    }
+
+    std::vector<std::wstring> running;
+    if (IsProcessRunningFromDirectory(targetDir, &running)) {
+        error = L"The application is running from the target directory. Close it first:";
+        for (auto& n : running) error += L" " + n;
+        return false;
+    }
+
+    const std::vector<std::wstring> preserve = { L"data", L"version.dll", L"portable.ini", L"portable-shim-backup" };
+
+    if (backup) {
+        if (phase) phase(true);
+        wchar_t stamp[40];
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        _snwprintf_s(stamp, _countof(stamp), _TRUNCATE, L"update-%04u%02u%02u-%02u%02u%02u",
+                     st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        std::wstring backupDir = JoinPath(targetDir, std::wstring(L"portable-shim-backup\\") + stamp);
+        if (!MakeDirs(backupDir)) { error = L"Cannot create backup directory: " + backupDir; return false; }
+        if (log) log(L"Backing up current app files to: " + backupDir);
+        uint64_t total = 0;
+        std::wstring pattern = FixLongPath(JoinPath(targetDir, L"*"));
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                bool skip = false;
+                for (auto& s : preserve) if (_wcsicmp(fd.cFileName, s.c_str()) == 0) skip = true;
+                if (skip) continue;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) total += DirSize(JoinPath(targetDir, fd.cFileName));
+                else total += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        uint64_t copied = 0;
+        std::wstring copyErr;
+        if (!CopyDirectoryMerge(targetDir, backupDir, preserve, total, copied, nullptr, progress, copyErr)) {
+            error = L"Backup failed: " + copyErr;
+            return false;
+        }
+    }
+
+    uint64_t totalBytes = DirSize(extractedDir);
+    uint64_t copied = 0;
+    if (phase) phase(false);
+    if (log) log(L"Applying to: " + targetDir);
+    if (!CopyDirectoryMerge(extractedDir, targetDir, preserve, totalBytes, copied, log, progress, error))
+        return false;
+
+    if (log) {
+        log(L"Applied, copied " + FormatSize(copied) + L".");
+        if (!shim) log(L"Warning: target has no version.dll; official updates are not disabled.");
+    }
+    return true;
+}

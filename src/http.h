@@ -1,0 +1,58 @@
+#pragma once
+#include <windows.h>
+#include <string>
+#include <functional>
+#include <cstdint>
+
+// ---------------------------------------------------------------------------
+// Minimal HTTP client (WinHTTP, no third-party dependency).
+//
+// Only GET requests are needed: version feeds are small text/JSON responses and
+// upgrade packages are streamed to a temporary file.  Every entry point also
+// accepts a `file://` URL or a plain local path, so the whole detection and
+// upgrade pipeline can be exercised offline by the automated tests.
+// ---------------------------------------------------------------------------
+
+struct HttpTextResult {
+    bool ok = false;
+    DWORD status = 0;
+    std::string body;            // raw bytes (UTF-8 / JSON)
+    std::wstring bodyText;       // body decoded as UTF-8 (best effort)
+    std::wstring location;       // Location header of the first response, if any
+    std::wstring effectiveUrl;   // final URL (after redirects, or the local file path)
+    std::wstring contentType;
+    std::wstring error;          // Chinese, user facing
+};
+
+// GET a text resource.  Redirects are followed.  `file://`/local paths are read
+// from disk.  `timeoutMs` applies to connect/send/receive.
+bool HttpGetText(const std::wstring& url, HttpTextResult& result, int timeoutMs = 15000);
+
+// GET without following redirects and report the first response: Location header,
+// HTTP status and the request URL.  Used for version discovery from download
+// redirects (e.g. Cursor/OpenCode embed the version in the final file name).
+bool HttpProbeRedirect(const std::wstring& url, HttpTextResult& result, int timeoutMs = 15000);
+
+using DownloadProgressFn = std::function<void(uint64_t received, uint64_t total)>;
+using DownloadCancelFn = std::function<bool()>;
+
+struct HttpDownloadResult {
+    bool ok = false;
+    bool cancelled = false;
+    DWORD status = 0;
+    uint64_t bytes = 0;
+    uint64_t expected = 0;       // 0 when the server sent no Content-Length
+    std::wstring error;          // Chinese, user facing
+};
+
+// Stream a URL into `destPath` (created/truncated by this call).  The caller owns
+// the file and is responsible for deleting it.  `progress` is invoked from the
+// downloading thread; `cancel` is polled between chunks.
+bool HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
+                      const DownloadProgressFn& progress, const DownloadCancelFn& cancel,
+                      HttpDownloadResult& result, int timeoutMs = 30000);
+
+// URL classification helpers (shared by download, version probe and validation).
+bool HttpIsLocalUrl(const std::wstring& url);                 // file:// or plain path
+std::wstring HttpLocalPathFromUrl(const std::wstring& url);    // decoded path, empty when not local
+bool HttpUrlLooksUsable(const std::wstring& url);              // http(s):// or existing local file

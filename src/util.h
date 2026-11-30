@@ -1,0 +1,53 @@
+#pragma once
+#include <windows.h>
+#include <string>
+#include <vector>
+#include <functional>
+#include <cstdint>
+
+using LogFn = std::function<void(const std::wstring&)>;
+using ProgressFn = std::function<void(int percent)>;
+
+// text / path helpers
+std::string W2U8(const std::wstring& s);
+std::wstring U82W(const std::string& s);
+std::wstring JoinPath(const std::wstring& a, const std::wstring& b);
+std::wstring ParentDir(const std::wstring& p);
+std::wstring FileNameOf(const std::wstring& p);
+std::wstring BaseNameNoExt(const std::wstring& p);
+std::wstring FixLongPath(const std::wstring& p);
+std::wstring FullPath(const std::wstring& p);
+std::wstring TempDir();
+std::wstring FormatSize(uint64_t bytes);
+
+bool FileExists(const std::wstring& p);
+bool DirExists(const std::wstring& p);
+bool MakeDirs(const std::wstring& p);
+uint64_t DirSize(const std::wstring& dir);
+void DeleteTreeBestEffort(const std::wstring& dir);
+
+// console output for CLI mode
+void CliInit();
+void CliOut(const wchar_t* fmt, ...);
+
+// embedded resources
+bool ExtractResourceToFile(int resourceId, const std::wstring& dest, std::wstring& error);
+// Extract one embedded engine file into the per-session %TEMP% folder and return its path.
+// The session folder is deleted when the process exits (portable: nothing is cached).
+std::wstring EnsureEngineFile(int resourceId, const wchar_t* fileName, std::wstring& error);
+std::wstring SessionEngineDir();
+void CleanupSessionEngineDir();
+// Remove engine/temp leftovers of earlier crashed runs (best effort, safe for running instances).
+void CleanupStalePortableTemp();
+
+// process helpers
+bool RunProcess(const std::wstring& exePath, const std::wstring& args, DWORD& exitCode,
+                std::wstring& error, bool hidden = true);
+bool IsProcessRunningFromDirectory(const std::wstring& dir, std::vector<std::wstring>* names);
+
+// file copy merge with progress (bytes done / total)
+bool CopyDirectoryMerge(const std::wstring& srcDir, const std::wstring& dstDir,
+                        const std::vector<std::wstring>& skipTopNames,
+                        uint64_t totalBytes, uint64_t& copiedBytes,
+                        const LogFn& log, const ProgressFn& progress,
+                        std::wstring& error);

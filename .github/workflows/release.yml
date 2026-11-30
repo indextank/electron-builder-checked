@@ -1,0 +1,85 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: build / verify / release
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify package version matches tag
+        run: npx tsx scripts/check-version-tag.ts
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build Windows NSIS installer
+        run: npm run dist
+
+      - name: Verify installer artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          artifact="release/electron-builder-checked-${version}-setup.exe"
+          if [ ! -f "$artifact" ]; then
+            echo "::error::未找到安装包 $artifact"
+            ls -R release || true
+            exit 1
+          fi
+          echo "ARTIFACT=$artifact" >> "$GITHUB_ENV"
+
+      - name: Generate release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          npx tsx scripts/release-notes.ts "$version" > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "::error::发布说明为空"
+            exit 1
+          fi
+
+      - name: Create or update GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::缺少 GH_TOKEN（secrets.GITHUB_TOKEN），无法创建 Release"
+            exit 1
+          fi
+          version=$(node -p "require('./package.json').version")
+          tag="v${version}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$tag" --notes-file release-notes.md
+          else
+            gh release create "$tag" --title "$tag" --notes-file release-notes.md
+          fi
+          gh release upload "$tag" "$ARTIFACT" --clobber
+          echo "已发布 Release $tag 并上传 $ARTIFACT"

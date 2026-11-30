@@ -1,0 +1,559 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "software.h"
+#include "package.h"
+#include "http.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+
+// ===========================================================================
+// version feed
+// ===========================================================================
+namespace {
+
+std::wstring ReplaceAll(std::wstring text, const std::wstring& from, const std::wstring& to) {
+    if (from.empty()) return text;
+    std::wstring out;
+    size_t pos = 0;
+    for (;;) {
+        size_t hit = text.find(from, pos);
+        if (hit == std::wstring::npos) { out += text.substr(pos); break; }
+        out += text.substr(pos, hit - pos);
+        out += to;
+        pos = hit + from.size();
+    }
+    return out;
+}
+
+std::string JsonStringField(const std::string& json, const std::wstring& field) {
+    std::string needle = "\"" + W2U8(field) + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return std::string();
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return std::string();
+    ++pos;
+    while (pos < json.size() && isspace((unsigned char)json[pos])) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return std::string();
+    std::string out;
+    for (size_t i = pos + 1; i < json.size(); ++i) {
+        char c = json[i];
+        if (c == '\\' && i + 1 < json.size()) {
+            char n = json[++i];
+            out.push_back(n == 'n' ? '\n' : n == 't' ? '\t' : n);
+            continue;
+        }
+        if (c == '"') break;
+        out.push_back(c);
+    }
+    return out;
+}
+
+// Reads a field from a JSON body, falling back to YAML/plain "field: value" text.
+// Some update feeds (electron-updater yml) are not JSON but carry the same keys.
+std::string TextFieldValue(const std::string& body, const std::wstring& field) {
+    std::string jsonValue = JsonStringField(body, field);
+    if (!jsonValue.empty()) return jsonValue;
+
+    const std::string key = W2U8(field);
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t eol = body.find('\n', pos);
+        std::string line = body.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        pos = (eol == std::string::npos) ? body.size() : eol + 1;
+        size_t start = line.find_first_not_of(" \t\r");
+        if (start == std::string::npos) continue;
+        std::string text = line.substr(start);
+        if (text.compare(0, key.size(), key) != 0) continue;
+        if (text.size() <= key.size() || text[key.size()] != ':') continue;
+        std::string value = text.substr(key.size() + 1);
+        size_t vs = value.find_first_not_of(" \t\r");
+        if (vs == std::string::npos) continue;
+        value = value.substr(vs);
+        while (!value.empty() && (value.back() == '\r' || value.back() == ' ' || value.back() == '\t'))
+            value.pop_back();
+        // YAML block scalar ("field: >-" / "|"): the value is on the next non-empty line.
+        if (value == ">-" || value == ">" || value == "|" || value == "|-") {
+            while (pos < body.size()) {
+                size_t e2 = body.find('\n', pos);
+                std::string nextLine =
+                    body.substr(pos, e2 == std::string::npos ? std::string::npos : e2 - pos);
+                pos = (e2 == std::string::npos) ? body.size() : e2 + 1;
+                size_t ns = nextLine.find_first_not_of(" \t\r");
+                if (ns == std::string::npos) continue;
+                value = nextLine.substr(ns);
+                while (!value.empty() && (value.back() == '\r' || value.back() == ' '))
+                    value.pop_back();
+                break;
+            }
+        }
+        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+            value = value.substr(1, value.size() - 2);
+        return value;
+    }
+    return std::string();
+}
+
+bool LooksLikeDownloadFile(const std::wstring& url) {
+    std::wstring path = url;
+    size_t q = path.find_first_of(L"?#");
+    if (q != std::wstring::npos) path = path.substr(0, q);
+    std::wstring lower = path;
+    for (auto& c : lower) c = (wchar_t)towlower(c);
+    const wchar_t* exts[] = { L".exe", L".zip", L".7z", L".msi", L".dmg", L".tar.gz" };
+    for (const wchar_t* ext : exts) {
+        size_t n = wcslen(ext);
+        if (lower.size() >= n && lower.compare(lower.size() - n, n, ext) == 0) return true;
+    }
+    return false;
+}
+
+std::wstring GitHubBaseUrl(const std::wstring& versionUrl) {
+    const std::wstring suffix = L"/releases/latest";
+    std::wstring url = versionUrl;
+    if (url.size() >= suffix.size() &&
+        _wcsicmp(url.c_str() + (url.size() - suffix.size()), suffix.c_str()) == 0)
+        url.erase(url.size() - suffix.size());
+    while (!url.empty() && (url.back() == L'/' || url.back() == L'\\')) url.pop_back();
+    return url;
+}
+
+}  // namespace
+
+bool ResolveLatestVersion(const SoftwareConfigEntry& entry, VersionFeedResult& out, const LogFn& log) {
+    out = VersionFeedResult();
+    switch (entry.versionSource) {
+    case VersionSourceKind::Static: {
+        out.downloadUrl = entry.downloadUrl;
+        out.source = L"固定下载地址";
+        out.error = L"版本来源为固定下载地址，最新版本未知";
+        if (log) log(L"[版本] " + entry.name + L": " + out.error);
+        return false;
+    }
+    case VersionSourceKind::UrlRedirect: {
+        if (entry.versionUrl.empty()) {
+            out.error = L"未配置版本探测地址";
+            return false;
+        }
+        HttpTextResult probe;
+        if (!HttpProbeRedirect(entry.versionUrl, probe)) {
+            out.error = probe.error.empty() ? L"版本探测失败" : probe.error;
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        std::wstring target = probe.location.empty() ? probe.effectiveUrl : probe.location;
+        std::wstring version = ExtractVersionFromUrl(target);
+        if (version.empty()) {
+            out.error = L"无法从下载地址解析版本号: " + target;
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        out.latest = version;
+        out.downloadUrl = LooksLikeDownloadFile(target)
+                              ? target
+                              : (entry.downloadUrl.empty() ? entry.versionUrl : entry.downloadUrl);
+        out.source = L"下载地址重定向";
+        out.ok = true;
+        if (log) log(L"[版本] " + entry.name + L": " + version + L"（" + out.source + L"）");
+        return true;
+    }
+    case VersionSourceKind::JsonApi: {
+        if (entry.versionUrl.empty()) {
+            out.error = L"未配置版本接口地址";
+            return false;
+        }
+        HttpTextResult resp;
+        if (!HttpGetText(entry.versionUrl, resp)) {
+            out.error = resp.error.empty() ? L"版本接口请求失败" : resp.error;
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        std::wstring field = entry.jsonVersionField.empty() ? L"version" : entry.jsonVersionField;
+        std::wstring version = U82W(TextFieldValue(resp.body, field));
+        if (version.empty()) {
+            out.error = L"版本接口未返回字段 " + field;
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        std::wstring url;
+        if (!entry.jsonUrlField.empty()) url = U82W(TextFieldValue(resp.body, entry.jsonUrlField));
+        if (url.empty()) url = entry.downloadUrl;
+        out.latest = version;
+        out.downloadUrl = url;
+        out.source = L"版本接口 " + field;
+        out.ok = true;
+        if (log) log(L"[版本] " + entry.name + L": " + version + L"（" + out.source + L"）");
+        return true;
+    }
+    case VersionSourceKind::GitHubLatest: {
+        if (entry.versionUrl.empty()) {
+            out.error = L"未配置 GitHub releases 页面";
+            return false;
+        }
+        HttpTextResult probe;
+        if (!HttpProbeRedirect(entry.versionUrl, probe)) {
+            out.error = probe.error.empty() ? L"GitHub 版本探测失败" : probe.error;
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        std::wstring target = probe.location.empty() ? probe.effectiveUrl : probe.location;
+        const std::wstring tagMarker = L"/releases/tag/";
+        size_t pos = target.find(tagMarker);
+        if (pos == std::wstring::npos) {
+            out.error = L"GitHub 未返回 releases/tag 重定向: " + target;
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        std::wstring tag = target.substr(pos + tagMarker.size());
+        while (!tag.empty() && (tag.back() == L'/' || tag.back() == L'?')) tag.pop_back();
+        std::wstring version = tag;
+        if (!entry.tagPrefix.empty() && version.size() >= entry.tagPrefix.size() &&
+            _wcsnicmp(version.c_str(), entry.tagPrefix.c_str(), entry.tagPrefix.size()) == 0) {
+            version.erase(0, entry.tagPrefix.size());
+        } else if (!version.empty() && (version[0] == L'v' || version[0] == L'V')) {
+            version.erase(0, 1);
+        }
+        if (!LooksLikeVersionToken(version)) {
+            out.error = L"无法从 GitHub tag 解析版本号: " + tag;
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        std::wstring download;
+        if (!entry.downloadUrl.empty()) {
+            download = entry.downloadUrl;  // version-only source (e.g. Hermes Setup)
+        } else {
+            std::wstring asset = ReplaceAll(entry.assetTemplate, L"{version}", version);
+            download = GitHubBaseUrl(entry.versionUrl) + L"/releases/download/" + tag + L"/" + asset;
+        }
+        out.latest = version;
+        out.tag = tag;
+        out.downloadUrl = download;
+        out.source = L"GitHub releases/latest";
+        out.ok = true;
+        if (log) log(L"[版本] " + entry.name + L": " + version + L"（" + out.source + L"）");
+        return true;
+    }
+    }
+    out.error = L"未知的版本来源类型";
+    return false;
+}
+
+// ===========================================================================
+// detection
+// ===========================================================================
+namespace {
+
+bool HasUpgradeSource(const SoftwareConfigEntry& e) {
+    switch (e.versionSource) {
+    case VersionSourceKind::Static:
+        return !e.downloadUrl.empty();
+    case VersionSourceKind::JsonApi:
+        return !e.versionUrl.empty() && (!e.jsonUrlField.empty() || !e.downloadUrl.empty());
+    case VersionSourceKind::UrlRedirect:
+        return !e.versionUrl.empty() || !e.downloadUrl.empty();
+    case VersionSourceKind::GitHubLatest:
+        return !e.versionUrl.empty() && (!e.assetTemplate.empty() || !e.downloadUrl.empty());
+    }
+    return false;
+}
+
+std::wstring LowerKey(const std::wstring& text) {
+    std::wstring out = text;
+    for (auto& c : out) c = (wchar_t)towlower(c);
+    while (!out.empty() && (out.back() == L'\\' || out.back() == L'/')) out.pop_back();
+    return out;
+}
+
+std::wstring PathCategorySuffix(const std::wstring& exePath) {
+    std::wstring lower = LowerKey(exePath);
+    if (lower.find(L"\\appdata\\local\\programs\\") != std::wstring::npos)
+        return L"（默认安装）";
+    if (lower.rfind(L"d:\\common\\codetools\\", 0) == 0) return L"（便携目录）";
+    return std::wstring();
+}
+
+std::wstring FindAppExecutable(const std::wstring& dir) {
+    std::wstring dirName = FileNameOf(dir);
+    std::wstring direct = JoinPath(dir, dirName + L".exe");
+    if (FileExists(direct)) return direct;
+    std::vector<std::wstring> candidates;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(FixLongPath(JoinPath(dir, L"*.exe")).c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::wstring name = fd.cFileName;
+            std::wstring lower = LowerKey(name);
+            if (lower.find(L"unins") != std::wstring::npos ||
+                lower.find(L"uninstall") != std::wstring::npos ||
+                lower.find(L"update") != std::wstring::npos ||
+                lower.find(L"setup") != std::wstring::npos ||
+                lower.find(L"elevate") != std::wstring::npos ||
+                lower.find(L"crash") != std::wstring::npos ||
+                lower.find(L"repair") != std::wstring::npos ||
+                lower.find(L"helper") != std::wstring::npos)
+                continue;
+            candidates.push_back(JoinPath(dir, name));
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (candidates.empty()) return std::wstring();
+    std::sort(candidates.begin(), candidates.end());
+    return candidates.front();
+}
+
+SoftwareRow MakeFailedRow(const SoftwareConfigEntry& entry, int configIndex, const std::wstring& error) {
+    SoftwareRow row;
+    row.id = entry.id;
+    row.configIndex = configIndex;
+    row.name = entry.name.empty() ? entry.id : entry.name;
+    row.key = entry.id + L"#<config>";
+    row.detectionFailed = true;
+    row.error = error;
+    row.canUpgrade = false;
+    row.button = UpgradeButton::DetectFailed;
+    return row;
+}
+
+}  // namespace
+
+DetectionStatus DetectSoftware(const DetectionConfig& config,
+                               const std::vector<std::wstring>& ignoredIds,
+                               bool includeIgnored, bool resolveLatest,
+                               std::vector<SoftwareRow>& rows, DetectionStats& stats,
+                               const LogFn& log) {
+    rows.clear();
+    stats = DetectionStats();
+    stats.ignoredCount = (int)ignoredIds.size();
+
+    std::vector<std::wstring> coveredDirs;   // install dirs already represented by catalogue rows
+    std::vector<SoftwareRow> catalogueRows;
+
+    // Directories that belong to a configured software entry are reserved from
+    // discovery even when the entry is ignored or currently undetected; otherwise
+    // an ignored software would come back as an automatically discovered row.
+    std::set<std::wstring> reservedDirs;
+    for (const auto& entry : config.software) {
+        for (const auto& configuredPath : entry.exePaths) {
+            std::wstring path = ExpandEnvVars(configuredPath);
+            if (FileExists(path)) reservedDirs.insert(LowerKey(ParentDir(path)));
+        }
+        if (!entry.portableDir.empty()) {
+            std::wstring dir = ExpandEnvVars(entry.portableDir);
+            if (DirExists(dir)) reservedDirs.insert(LowerKey(dir));
+        }
+    }
+
+    for (size_t ci = 0; ci < config.software.size(); ++ci) {
+        const SoftwareConfigEntry& entry = config.software[ci];
+        bool ignored = IsSoftwareIdIgnored(ignoredIds, entry.id);
+        if (ignored && !includeIgnored) continue;
+        if (log) log(L"[检测] " + (entry.name.empty() ? entry.id : entry.name) + L" ...");
+
+        if (entry.exePaths.empty()) {
+            SoftwareRow failedRow = MakeFailedRow(entry, (int)ci, L"未配置检测路径");
+            if (log) log(L"[检测失败] " + failedRow.name + L": " + failedRow.error);
+            catalogueRows.push_back(failedRow);
+            continue;
+        }
+        std::vector<std::wstring> existing;
+        std::set<std::wstring> seenPaths;
+        for (const auto& configuredPath : entry.exePaths) {
+            std::wstring path = ExpandEnvVars(configuredPath);
+            if (!FileExists(path)) continue;
+            if (!seenPaths.insert(LowerKey(path)).second) continue;
+            existing.push_back(path);
+        }
+        if (existing.empty()) {
+            if (log) log(L"[检测] 未安装（所有检测路径都不存在）");
+            continue;
+        }
+        std::vector<std::wstring> usedSuffixes;
+        for (size_t pi = 0; pi < existing.size(); ++pi) {
+            const std::wstring& exePath = existing[pi];
+            std::wstring installDir = ParentDir(exePath);
+            std::wstring displayName = entry.name.empty() ? BaseNameNoExt(exePath) : entry.name;
+            if (existing.size() > 1) {
+                std::wstring suffix = PathCategorySuffix(exePath);
+                if (suffix.empty() || std::count(usedSuffixes.begin(), usedSuffixes.end(), suffix) > 0)
+                    suffix = L"（路径" + std::to_wstring(pi + 1) + L"）";
+                usedSuffixes.push_back(suffix);
+                displayName += suffix;
+            }
+
+            if (entry.requireElectron && !LooksLikeElectronPayload(installDir)) {
+                SoftwareRow failed;
+                failed.id = entry.id;
+                failed.configIndex = (int)ci;
+                failed.name = displayName;
+                failed.exePath = exePath;
+                failed.installDir = installDir;
+                failed.key = entry.id + L"#" + LowerKey(exePath);
+                failed.detectionFailed = true;
+                failed.error = L"未检测到 Electron 特征（resources\\app.asar 等），请检查检测路径或关闭 requireElectron";
+                failed.canUpgrade = false;
+                failed.button = UpgradeButton::DetectFailed;
+                if (log) log(L"[检测失败] " + failed.name + L": " + failed.error);
+                catalogueRows.push_back(failed);
+                continue;
+            }
+
+            SoftwareRow row;
+            row.id = entry.id;
+            row.configIndex = (int)ci;
+            row.name = displayName;
+            row.exePath = exePath;
+            row.installDir = installDir;
+            row.portableDir = entry.portableDir.empty() ? installDir : ExpandEnvVars(entry.portableDir);
+            row.key = entry.id + L"#" + LowerKey(exePath);
+            row.ignored = ignored;
+            row.canUpgrade = HasUpgradeSource(entry);
+            row.version.current = DetectCurrentVersion(installDir, exePath);
+            row.version.currentStatus = row.version.current.empty() ? VersionStatus::Unknown : VersionStatus::Known;
+            coveredDirs.push_back(LowerKey(installDir));
+            catalogueRows.push_back(row);
+        }
+    }
+
+    // --- discovery: scan roots one level deep for unlisted Electron apps -----
+    std::vector<SoftwareRow> discoveredRows;
+    if (config.discover) {
+        std::vector<std::wstring> roots;
+        std::set<std::wstring> seenRoots;
+        for (const auto& configuredRoot : config.defaultRoots) {
+            std::wstring root = ExpandEnvVars(configuredRoot);
+            if (root.empty() || !seenRoots.insert(LowerKey(root)).second) continue;
+            roots.push_back(root);
+        }
+        for (const auto& configuredRoot : config.customRoots) {
+            std::wstring root = ExpandEnvVars(configuredRoot);
+            if (root.empty() || !seenRoots.insert(LowerKey(root)).second) continue;
+            roots.push_back(root);
+        }
+        std::set<std::wstring> seenDirs(reservedDirs.begin(), reservedDirs.end());
+        seenDirs.insert(coveredDirs.begin(), coveredDirs.end());
+        for (const auto& root : roots) {
+            if (!DirExists(root)) continue;
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW(FixLongPath(JoinPath(root, L"*")).c_str(), &fd);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                if (fd.cFileName[0] == L'.') continue;
+                std::wstring dir = JoinPath(root, fd.cFileName);
+                std::wstring key = LowerKey(dir);
+                if (seenDirs.count(key)) continue;
+                if (!LooksLikeElectronPayload(dir)) continue;
+                std::wstring exe = FindAppExecutable(dir);
+                if (exe.empty()) continue;
+                seenDirs.insert(key);
+                SoftwareRow row;
+                row.id = L"auto:" + SanitizeNameForFile(fd.cFileName);
+                bool autoIgnored = IsSoftwareIdIgnored(ignoredIds, row.id);
+                if (autoIgnored && !includeIgnored) continue;  // ignored software stays hidden
+                row.configIndex = -1;
+                row.name = BaseNameNoExt(exe);
+                row.exePath = exe;
+                row.installDir = dir;
+                row.portableDir = dir;
+                row.key = row.id + L"#" + key;
+                row.ignored = autoIgnored;
+                row.canUpgrade = false;
+                row.version.current = DetectCurrentVersion(dir, exe);
+                row.version.currentStatus = row.version.current.empty() ? VersionStatus::Unknown : VersionStatus::Known;
+                discoveredRows.push_back(row);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        std::sort(discoveredRows.begin(), discoveredRows.end(),
+                  [](const SoftwareRow& a, const SoftwareRow& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
+        if (log && !discoveredRows.empty())
+            log(L"[检测] 自动发现 " + std::to_wstring(discoveredRows.size()) + L" 个未配置的 Electron 软件");
+    }
+
+    rows = catalogueRows;
+    rows.insert(rows.end(), discoveredRows.begin(), discoveredRows.end());
+
+    // --- latest versions (network, parallel, failures are isolated) ----------
+    if (resolveLatest) {
+        std::map<std::wstring, const SoftwareConfigEntry*> entriesById;
+        for (const auto& entry : config.software) entriesById[LowerKey(entry.id)] = &entry;
+
+        std::map<std::wstring, VersionFeedResult> feeds;
+        std::vector<std::wstring> wanted;
+        std::set<std::wstring> wantedSet;
+        for (const auto& row : rows) {
+            if (row.detectionFailed || row.ignored || !row.canUpgrade) continue;
+            std::wstring key = LowerKey(row.id);
+            if (!entriesById.count(key)) continue;
+            if (wantedSet.insert(key).second) wanted.push_back(key);
+        }
+        if (!wanted.empty()) {
+            std::mutex logMutex;
+            LogFn safeLog = [&](const std::wstring& s) {
+                std::lock_guard<std::mutex> lock(logMutex);
+                if (log) log(s);
+            };
+            std::mutex resultMutex;
+            std::atomic<size_t> next{ 0 };
+            size_t workers = std::min<size_t>(wanted.size(), 4);
+            std::vector<std::thread> threads;
+            for (size_t t = 0; t < workers; ++t) {
+                threads.emplace_back([&]() {
+                    for (;;) {
+                        size_t i = next.fetch_add(1);
+                        if (i >= wanted.size()) break;
+                        VersionFeedResult feed;
+                        auto it = entriesById.find(wanted[i]);
+                        if (it == entriesById.end()) continue;
+                        ResolveLatestVersion(*it->second, feed, safeLog);
+                        std::lock_guard<std::mutex> lock(resultMutex);
+                        feeds[wanted[i]] = feed;
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+        }
+
+        for (auto& row : rows) {
+            if (row.detectionFailed || row.ignored || !row.canUpgrade) continue;
+            auto it = feeds.find(LowerKey(row.id));
+            if (it == feeds.end()) continue;
+            const VersionFeedResult& feed = it->second;
+            row.downloadUrl = feed.downloadUrl;
+            if (feed.ok && !feed.latest.empty()) {
+                row.version.latest = feed.latest;
+                row.version.latestStatus = VersionStatus::Known;
+                row.version.latestSource = feed.source;
+            } else {
+                row.version.latestStatus = VersionStatus::Unknown;
+                row.version.latestSource = feed.error.empty() ? L"未知" : feed.error;
+            }
+        }
+    } else {
+        for (auto& row : rows) {
+            if (row.ignored) continue;
+            row.version.latestStatus = VersionStatus::Unknown;
+            row.version.latestSource = L"离线模式，未查询最新版本";
+        }
+    }
+
+    // --- stats / status ------------------------------------------------------
+    for (const auto& row : rows) {
+        if (row.detectionFailed) ++stats.failedCount;
+        else if (!row.ignored) ++stats.successCount;
+    }
+    DetectionStatus status;
+    if (rows.empty() && stats.failedCount == 0) status = DetectionStatus::Empty;
+    else if (stats.failedCount > 0 && stats.successCount > 0) status = DetectionStatus::PartialFailure;
+    else if (stats.failedCount > 0) status = DetectionStatus::TotalFailure;
+    else if (stats.successCount == 0) status = DetectionStatus::Empty;
+    else status = DetectionStatus::Ready;
+    return status;
+}

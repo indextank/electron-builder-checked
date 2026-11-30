@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>electron-builder-checked</title>
+  </head>
+  <body>
+    <div class="app">
+      <header class="title-bar">
+        <div id="title-left" class="title-left"></div>
+        <div class="window-controls">
+          <button type="button" class="window-control" data-window-action="minimize" aria-label="最小化">—</button>
+          <button type="button" class="window-control" data-window-action="maximize" aria-label="最大化或还原">□</button>
+          <button type="button" class="window-control window-control-close" data-window-action="close" aria-label="关闭">✕</button>
+        </div>
+      </header>
+
+      <div class="tab-row">
+        <nav class="tabs" role="tablist" aria-label="功能标签页">
+          <button
+            type="button"
+            role="tab"
+            id="tab-installer"
+            class="tab is-active"
+            data-tab="installer"
+            aria-selected="true"
+            aria-controls="panel-installer"
+          >
+            安装包升级
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-software"
+            class="tab"
+            data-tab="software"
+            aria-selected="false"
+            aria-controls="panel-software"
+            tabindex="-1"
+          >
+            软件检测与升级
+          </button>
+        </nav>
+        <div id="author-bar" class="author-bar"></div>
+      </div>
+
+      <main class="content">
+        <section
+          id="panel-installer"
+          class="panel"
+          role="tabpanel"
+          aria-labelledby="tab-installer"
+        >
+          <h2>安装包升级</h2>
+          <p>检测 Electron 应用的官方安装包，解包并覆盖到对应的便携目录。</p>
+          <div class="card">
+            <h3>工作方式</h3>
+            <p>
+              仓库内的便携引擎负责检测、解包与覆盖升级；此桌面界面负责统一入口、版本展示与发布。
+            </p>
+          </div>
+        </section>
+
+        <section
+          id="panel-software"
+          class="panel"
+          role="tabpanel"
+          aria-labelledby="tab-software"
+          hidden
+        >
+          <h2>软件检测与升级</h2>
+          <p>列出本机已安装的 Electron 软件，展示当前版本与最新版本，并按需升级。</p>
+          <div class="card">
+            <h3>版本来源</h3>
+            <p>
+              当前版本优先读取软件的产品版本（product.json / exe 版本资源 / install-stamp.json），
+              最新版本来自各软件官方更新接口。
+            </p>
+          </div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
