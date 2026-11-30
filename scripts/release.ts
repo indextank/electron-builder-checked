@@ -91,7 +91,7 @@ function main(): void {
   prependChangelog(entry);
 
   git(['add', 'package.json', 'package-lock.json', 'CHANGELOG.md']);
-  git(['commit', '-m', `chore(release): v${next} [skip ci]`]);
+  git(['commit', '-m', `chore(release): v${next}`]);
   git(['tag', '-a', `v${next}`, '-m', `v${next}`]);
 
   console.log(`已发布 v${next}（${level}，自 ${tag ?? '仓库起始'} 以来的 ${commits.length} 个提交）`);
