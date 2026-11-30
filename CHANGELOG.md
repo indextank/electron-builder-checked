@@ -8,8 +8,6 @@
 
 - docs: add Electron UI verification screenshot
 
-本项目遵循语义化版本；版本号以 package.json 的 version 为唯一来源。
-
 ## [1.0.0] - 2026-11-30
 
 ### Added

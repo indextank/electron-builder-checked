@@ -6,6 +6,7 @@ import {
   buildChangelogEntry,
   bumpVersion,
   isValidVersion,
+  mergeChangelog,
   parseVersion,
   resolveBump,
   type BumpLevel,
@@ -64,10 +65,8 @@ function updatePackageVersion(version: string): void {
 
 function prependChangelog(entry: string): void {
   const path = resolve(process.cwd(), 'CHANGELOG.md');
-  const header = '# Changelog\n\n本项目遵循语义化版本；版本号以 package.json 的 version 为唯一来源。\n\n';
   const existing = existsSync(path) ? readFileSync(path, 'utf8') : '';
-  const body = existing.startsWith('# Changelog') ? existing.slice(existing.indexOf('\n\n') + 2) : existing;
-  writeFileSync(path, `${header}${entry}\n${body}`.replace(/\n{3,}/g, '\n\n'), 'utf8');
+  writeFileSync(path, mergeChangelog(existing, entry), 'utf8');
 }
 
 function main(): void {

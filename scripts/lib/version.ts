@@ -148,3 +148,14 @@ export function extractChangelogSection(changelog: string, version: string): str
   const section = next >= 0 ? rest.slice(0, next) : rest;
   return section.trim();
 }
+
+const CHANGELOG_HEADER =
+  '# Changelog\n\n本项目遵循语义化版本；版本号以 package.json 的 version 为唯一来源。\n\n';
+
+/** Prepend a generated section without duplicating the file header/description. */
+export function mergeChangelog(existing: string, entry: string): string {
+  const start = existing.indexOf('## [');
+  const body = start >= 0 ? existing.slice(start).trimEnd() : '';
+  const merged = `${CHANGELOG_HEADER}${entry.trim()}\n${body ? `\n${body}\n` : ''}`;
+  return `${merged.replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
+}

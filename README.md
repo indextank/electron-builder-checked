@@ -280,6 +280,6 @@ npm start             # 构建后启动 Electron 应用
 
 ### 测试与发布流水线
 
-- 单元测试覆盖：版本解析/递增/升级类型判定/CHANGELOG 生成（含非法输入）、URL 白名单；组件测试覆盖标题版本位与作者栏的加载中、成功、失败三种状态，共 38 个用例。
+- 单元测试覆盖：版本解析/递增/升级类型判定/CHANGELOG 生成（含非法输入）、URL 白名单；组件测试覆盖标题版本位与作者栏的加载中、成功、失败三种状态，共 39 个用例。
 - GitHub Actions（`.github/workflows/release.yml`）：push 到 `main` 或 `workflow_dispatch` 触发，`contents: write`；依次检出、安装 Node 22 与依赖、校验版本与 tag、类型检查、单元测试、electron-builder 打 NSIS、校验安装包名称、生成发布说明、用 GitHub CLI 创建/更新 `vX.Y.Z` Release 并上传 exe。缺少 token、依赖安装、类型检查、测试、打包或上传失败都会以非零状态退出并输出明确原因。
 

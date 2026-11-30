@@ -5,6 +5,7 @@ import {
   bumpVersion,
   detectBump,
   extractChangelogSection,
+  mergeChangelog,
   parseVersion,
   resolveBump,
   VersionParseError,
@@ -82,6 +83,18 @@ describe('buildChangelogEntry', () => {
   it('非法版本或日期抛出明确错误', () => {
     expect(() => buildChangelogEntry('1.2', '2026-01-02', commits)).toThrow(/非法版本号/);
     expect(() => buildChangelogEntry('1.2.3', '2026/01/02', commits)).toThrow(/非法日期/);
+  });
+
+  it('mergeChangelog 不会重复文件头/说明', () => {
+    const time = '2026-01-02';
+    const v100 = buildChangelogEntry('1.0.0', '2026-01-01', [{ subject: 'feat: init' }]);
+    const v101 = buildChangelogEntry('1.0.1', time, [{ subject: 'fix: bug' }]);
+    const once = mergeChangelog('', v100);
+    const twice = mergeChangelog(once, v101);
+    expect(twice.match(/# Changelog/g)?.length).toBe(1);
+    expect(twice.match(/本项目遵循语义化版本/g)?.length).toBe(1);
+    expect(twice).toContain('## [1.0.1]');
+    expect(twice).toContain('## [1.0.0]');
   });
 
   it('可以按版本提取段落', () => {
