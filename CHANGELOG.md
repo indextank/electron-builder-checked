@@ -2,6 +2,12 @@
 
 本项目遵循语义化版本；版本号以 package.json 的 version 为唯一来源。
 
+## [1.1.0] - 2026-12-01
+
+### Added
+
+- feat: ship portable exe with version badge and GitHub link
+
 ## [1.0.4] - 2026-11-30
 
 ### Fixed
