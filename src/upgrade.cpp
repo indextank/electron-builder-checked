@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cstdio>
 #include <cctype>
+#include <mutex>
+#include <set>
 
 // ===========================================================================
 // temporary names
@@ -183,16 +185,29 @@ bool ValidateUpgradeRequest(const UpgradeRequest& req, std::wstring& error,
 // ===========================================================================
 namespace {
 
-// Process-wide guard: only one upgrade may run at a time.
-std::atomic<bool> g_upgradeGuard{ false };
+// One upgrade per software item may run at a time; different software items can
+// be upgraded concurrently (each worker uses its own 7z engine instance).
+std::mutex g_upgradeGuardMutex;
+std::set<std::wstring> g_upgradingKeys;
+
+std::wstring UpgradeGuardKey(const UpgradeRequest& req) {
+    if (!req.row.key.empty()) return req.row.key;
+    if (!req.row.id.empty()) return req.row.id;
+    return req.row.name;
+}
 
 struct GuardScope {
     bool acquired = false;
-    GuardScope() {
-        bool expected = false;
-        acquired = g_upgradeGuard.compare_exchange_strong(expected, true);
+    std::wstring key;
+    explicit GuardScope(const std::wstring& upgradeKey) : key(upgradeKey) {
+        std::lock_guard<std::mutex> lock(g_upgradeGuardMutex);
+        acquired = g_upgradingKeys.insert(key).second;
     }
-    ~GuardScope() { if (acquired) g_upgradeGuard.store(false); }
+    ~GuardScope() {
+        if (!acquired) return;
+        std::lock_guard<std::mutex> lock(g_upgradeGuardMutex);
+        g_upgradingKeys.erase(key);
+    }
 };
 
 std::wstring FindLatestBackupDir(const std::wstring& targetDir) {
@@ -258,10 +273,10 @@ UpgradeResult RunSoftwareUpgrade(const UpgradeRequest& req,
         return result;
     };
 
-    GuardScope guard;
+    GuardScope guard(UpgradeGuardKey(req));
     if (!guard.acquired) {
         result.errorCode = UpgradeErrorCode::Busy;
-        result.error = L"已有升级任务正在进行中，请等待完成后再试";
+        result.error = L"该软件已有升级任务正在进行中，请等待完成后再试";
         result.state = UpgradeState::Failed;
         result.trace.push_back(UpgradeState::Failed);
         if (onState) onState(UpgradeState::Failed, 0);

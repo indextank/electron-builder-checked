@@ -71,6 +71,7 @@ struct LogBuffer {
 struct Options {
     std::wstring sub;
     std::wstring id;
+    std::wstring secondId;     // optional second software id for concurrency checks
     std::wstring configPath;   // optional read-only INI (never created)
     bool offline = false;
     bool noBackup = false;
@@ -84,6 +85,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& opt) {
         else if (a == L"--offline" || a == L"--no-latest") opt.offline = true;
         else if (a == L"--no-backup") opt.noBackup = true;
         else if (a == L"--concurrency-check") opt.concurrencyCheck = true;
+        else if (a == L"--second" && i + 1 < argc) opt.secondId = argv[++i];
         else if (a.rfind(L"--", 0) == 0) {
             CliOut(L"ERROR=unknown option: %ls", a.c_str());
             return false;
@@ -175,7 +177,7 @@ int RunSoftwareCliCommand(int argc, wchar_t** argv) {
     if (argc < 4) {
         CliOut(L"software <list|upgrade> [options]");
         CliOut(L"  list [--config <ini>] [--offline]");
-        CliOut(L"  upgrade <id> [--config <ini>] [--no-backup] [--concurrency-check] [--offline]");
+        CliOut(L"  upgrade <id> [--config <ini>] [--no-backup] [--concurrency-check] [--second <id>] [--offline]");
         CliOut(L"");
         CliOut(L"The build is single-file portable: the built-in catalogue is compiled into the exe.");
         CliOut(L"--config reads an external INI file but never creates or modifies files.");
@@ -277,11 +279,57 @@ int RunSoftwareCliCommand(int argc, wchar_t** argv) {
                                             nullptr);
             });
             for (int i = 0; i < 400 && !paused.load(); ++i) Sleep(5);
-            UpgradeResult second = RunSoftwareUpgrade(req, &z7, nullptr, nullptr, nullptr, nullptr);
-            secondStart = second.ok ? L"allowed"
-                                    : (second.error.find(L"正在进行") != std::wstring::npos
-                                           ? L"blocked"
-                                           : L"rejected: " + second.error);
+            if (!opt.secondId.empty() && _wcsicmp(opt.secondId.c_str(), opt.id.c_str()) != 0) {
+                // Different software may upgrade concurrently: only the same row is
+                // guarded, so this second request must be accepted and complete.
+                const SoftwareRow* other = nullptr;
+                for (const auto& candidate : snap.rows) {
+                    if (_wcsicmp(candidate.id.c_str(), opt.secondId.c_str()) == 0 &&
+                        !candidate.ignored && !candidate.detectionFailed) {
+                        other = &candidate;
+                        break;
+                    }
+                }
+                if (!other) {
+                    secondStart = L"missing-second";
+                } else {
+                    UpgradeRequest otherReq;
+                    otherReq.row = *other;
+                    otherReq.backup = !opt.noBackup;
+                    const SoftwareConfigEntry* otherEntry = FindConfigEntry(cfg, other->id);
+                    SoftwareConfigEntry otherSynthetic;
+                    if (!otherEntry) {
+                        otherSynthetic.id = other->id;
+                        otherSynthetic.name = other->name;
+                        otherSynthetic.exePaths = { other->exePath };
+                        otherSynthetic.portableDir = other->portableDir;
+                        otherSynthetic.versionSource = VersionSourceKind::Static;
+                        otherSynthetic.downloadUrl = other->downloadUrl;
+                        otherEntry = &otherSynthetic;
+                    }
+                    otherReq.config = *otherEntry;
+                    otherReq.row.downloadUrl = ExpandEnvVars(FindEntryDownloadUrl(*otherEntry));
+                    if (!opt.offline && otherEntry->versionSource != VersionSourceKind::Static) {
+                        VersionFeedResult otherFeed;
+                        if (ResolveLatestVersion(*otherEntry, otherFeed, log) &&
+                            !otherFeed.downloadUrl.empty())
+                            otherReq.row.downloadUrl = otherFeed.downloadUrl;
+                    }
+                    UpgradeResult second = RunSoftwareUpgrade(otherReq, &z7, nullptr, nullptr,
+                                                              nullptr, nullptr);
+                    secondStart = second.ok
+                                      ? L"allowed"
+                                      : (second.error.find(L"正在进行") != std::wstring::npos
+                                             ? L"blocked"
+                                             : L"rejected: " + second.error);
+                }
+            } else {
+                UpgradeResult second = RunSoftwareUpgrade(req, &z7, nullptr, nullptr, nullptr, nullptr);
+                secondStart = second.ok ? L"allowed"
+                                        : (second.error.find(L"正在进行") != std::wstring::npos
+                                               ? L"blocked"
+                                               : L"rejected: " + second.error);
+            }
             release.store(true);
             first.join();
         } else {

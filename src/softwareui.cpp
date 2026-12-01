@@ -52,11 +52,9 @@ std::wstring g_configPath;                       // empty = built-in catalogue (
 std::vector<std::wstring> g_sessionRoots;        // session-only custom detection roots
 
 std::atomic<bool> g_detecting{ false };
-std::atomic<bool> g_upgradeBusy{ false };
+std::atomic<int> g_activeUpgrades{ 0 };
 std::atomic<bool> g_cancelUpgrade{ false };
 std::wstring g_upgradeRowKey;
-SevenZipEngine g_z7;
-bool g_z7Ready = false;
 int g_selected = -1;
 
 struct UpgradeStateMsg {
@@ -262,7 +260,7 @@ void SetProgressMode(bool marquee, int percent) {
 }
 
 void UpdateToolbar() {
-    bool busy = g_detecting.load() || g_upgradeBusy.load();
+    bool busy = g_detecting.load() || g_activeUpgrades.load() > 0;
     if (g_btnRefresh) EnableWindow(g_btnRefresh, !busy);
     if (g_btnPaths) EnableWindow(g_btnPaths, !busy);
     if (g_chkShowIgnored) EnableWindow(g_chkShowIgnored, !busy);
@@ -359,7 +357,9 @@ void DrawActionCell(HDC hdc, int index) {
     if (!GetActionCellRect(index, cell)) return;
     const SoftwareRow& row = g_rows[(size_t)index];
     UpgradeButton button = DeriveUpgradeButton(row, ShowIgnoredChecked());
-    bool busy = g_upgradeBusy.load() || g_detecting.load();
+    // Only this row's own upgrade state (or an active detection pass) disables its
+    // action buttons; another row's running upgrade must not block this one.
+    bool busy = g_detecting.load() || IsActiveUpgradeState(row.upgradeState);
 
     RECT primary = cell;
     primary.left += 6;
@@ -498,7 +498,12 @@ DWORD WINAPI UpgradeThreadProc(LPVOID param) {
     UpgradeCancelFn cancel = []() { return g_cancelUpgrade.load(); };
     UpgradeDoneMsg* done = new UpgradeDoneMsg();
     done->key = key;
-    done->result = RunSoftwareUpgrade(arg->req, &g_z7, nullptr, onState, log, cancel);
+    SevenZipEngine engine;  // one engine per worker: different rows may upgrade concurrently
+    std::wstring engineError;
+    std::wstring dllPath = EnsureEngineFile(IDR_7ZDLL, L"7z.dll", engineError);
+    bool engineReady = !dllPath.empty() && engine.Load(dllPath, engineError);
+    done->result = RunSoftwareUpgrade(arg->req, engineReady ? &engine : nullptr, nullptr, onState,
+                                      log, cancel);
     PostMessageW(win, WM_SW_UPGRADE_DONE, 0, (LPARAM)done);
     delete arg;
     return 0;
@@ -509,7 +514,7 @@ DWORD WINAPI UpgradeThreadProc(LPVOID param) {
 // ===========================================================================
 void StartDetection() {
     if (!g_win) return;
-    if (g_detecting.load() || g_upgradeBusy.load()) return;
+    if (g_detecting.load() || g_activeUpgrades.load() > 0) return;
     g_detecting.store(true);
     g_detectStatus = DetectionStatus::Loading;
     g_rows.clear();
@@ -554,11 +559,12 @@ void OpenSoftwareFolder(int index) {
 
 void ToggleIgnore(int index) {
     if (index < 0 || index >= (int)g_rows.size()) return;
-    if (g_upgradeBusy.load() || g_detecting.load()) {
-        SetStatus(L"任务进行中，无法修改忽略状态");
+    const SoftwareRow& target = g_rows[(size_t)index];
+    if (g_detecting.load() || IsActiveUpgradeState(target.upgradeState)) {
+        SetStatus(L"该软件正在任务中，无法修改忽略状态");
         return;
     }
-    SoftwareRow row = g_rows[(size_t)index];
+    SoftwareRow row = target;
     bool newIgnored = !row.ignored;
     // Session-only: absolutely no file is written; ignoring is forgotten on exit.
     bool present = IsSoftwareIdIgnored(g_ignored, row.id);
@@ -586,15 +592,15 @@ void ToggleIgnore(int index) {
 
 void StartUpgrade(int index) {
     if (index < 0 || index >= (int)g_rows.size()) return;
-    if (g_upgradeBusy.load()) {
-        SetStatus(L"已有升级任务正在进行中，请等待完成");
-        return;
-    }
     if (g_detecting.load()) {
         SetStatus(L"正在检测，请稍候再升级");
         return;
     }
     SoftwareRow& row = g_rows[(size_t)index];
+    if (IsActiveUpgradeState(row.upgradeState)) {
+        SetStatus(L"该软件正在升级，请等待完成");
+        return;
+    }
     UpgradeButton button = DeriveUpgradeButton(row, ShowIgnoredChecked());
     if (button == UpgradeButton::DetectFailed) {
         StartDetection();
@@ -610,20 +616,6 @@ void StartUpgrade(int index) {
     }
     if (button != UpgradeButton::Upgrade && button != UpgradeButton::Retry) {
         return;
-    }
-
-    if (!g_z7Ready) {
-        std::wstring error;
-        std::wstring dll = EnsureEngineFile(IDR_7ZDLL, L"7z.dll", error);
-        if (dll.empty() || !g_z7.Load(dll, error)) {
-            row.upgradeState = UpgradeState::Failed;
-            row.error = L"7z.dll 解包引擎未就绪: " + error;
-            UpdateRowItem(index);
-            SetStatus(L"升级失败：解包引擎未就绪");
-            MessageBoxW(g_win, row.error.c_str(), L"升级失败", MB_ICONWARNING);
-            return;
-        }
-        g_z7Ready = true;
     }
 
     UpgradeRequest req;
@@ -644,7 +636,7 @@ void StartUpgrade(int index) {
         req.config.downloadUrl = row.downloadUrl;
     }
 
-    g_upgradeBusy.store(true);
+    g_activeUpgrades.fetch_add(1);
     g_cancelUpgrade.store(false);
     g_upgradeRowKey = row.key;
     row.upgradeState = UpgradeState::Verifying;
@@ -664,7 +656,7 @@ void StartUpgrade(int index) {
         CloseHandle(th);
     } else {
         delete arg;
-        g_upgradeBusy.store(false);
+        g_activeUpgrades.fetch_sub(1);
         row.upgradeState = UpgradeState::Failed;
         row.error = L"无法启动升级线程";
         UpdateRowItem(index);
@@ -1229,7 +1221,7 @@ LRESULT CALLBACK SoftwareWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 UpdateRowItem(index);
             }
-            g_upgradeBusy.store(false);
+            g_activeUpgrades.fetch_sub(1);
             g_cancelUpgrade.store(false);
             UpdateToolbar();
             SetProgressMode(false, done->result.ok ? 100 : 0);
@@ -1326,12 +1318,10 @@ void ActivateSoftwarePanel() {
 }
 
 void ShutdownSoftwareEngines() {
-    if (g_z7Ready) {
-        g_z7.Unload();
-        g_z7Ready = false;
-    }
+    // Upgrades load their own 7z.dll instance on the worker thread, so nothing is
+    // kept loaded here between upgrades.
 }
 
 bool IsSoftwarePanelBusy() {
-    return g_upgradeBusy.load() || g_detecting.load();
+    return g_activeUpgrades.load() > 0 || g_detecting.load();
 }

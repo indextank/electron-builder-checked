@@ -641,6 +641,11 @@ try {
     Check ($r.map['SECOND_START'] -eq 'blocked') ('second concurrent upgrade blocked: ' + $r.map['SECOND_START'])
     Check ($r.map['STAGES'] -match 'succeeded$') 'first upgrade completes after the blocked attempt'
 
+    # A different software item must not be blocked by an in-flight upgrade.
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'good', '--config', $customCfg, '--concurrency-check', '--second', 'derived')
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') 'parallel check: first upgrade succeeds'
+    Check ($r.map['SECOND_START'] -eq 'allowed') ('different software may upgrade concurrently: ' + $r.map['SECOND_START'])
+
     # ------------------------------------------------------------------
     Write-Host "`n== GUI: tabs, click regions, ignore persistence, dialog centering, resize =="
     # ------------------------------------------------------------------
