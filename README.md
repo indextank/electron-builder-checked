@@ -8,37 +8,16 @@
 - 输出：单个 exe（约 3.9 MB，内含图标、7-Zip 引擎、许可文本与全部内置软件目录），无需安装、无需额外运行库
 - **便携承诺**：exe 运行期间不读写任何配置文件；关闭后除 exe 本身外不在系统留下配置/缓存/残留文件（引擎临时文件在 `%TEMP%` 的本次会话目录中，退出即清理，异常退出遗留会在下次启动时清理）。忽略状态因此仅在本次运行有效。
 
-## 目录结构
 
-```text
-D:\electron-builder-checked\
-  bin\electron-builder-checked.exe   最终单文件程序
-  src\main.cpp                       GUI + 命令行入口
-  src\sevenzip.h/.cpp                7z.dll 进程内解包引擎及原始 LZMA/LZMA2 等解码器
-  src\cli7za.h/.cpp                  7za.exe 外部进程解包引擎
-  src\inno.h/.cpp                    Inno Setup 检测、头部解析与校验解包引擎
-  src\package.h/.cpp                 检测 / 解包 / 覆盖升级逻辑
-  src\http.h/.cpp                    WinHTTP 下载与版本接口客户端（无第三方依赖，支持 file://）
-  src\software.h                     软件检测/升级数据模型、状态枚举、内置目录与升级接口
-  src\software.cpp                   内置软件目录（编译进 exe）、可选只读 INI 解析、版本比较
-  src\detect.cpp                     宿主机软件检测、目录扫描发现、版本来源解析
-  src\upgrade.cpp                    升级状态机（校验→下载→解包→备份→应用→刷新版本）
-  src\softwareui.h/.cpp              主窗口“软件检测与升级”标签页面板（列表、按钮、进度）
-  src\softwarecli.h/.cpp             --cli software ... 自动化命令行
-  src\util.h/.cpp                    资源释放、进程、文件复制、会话临时目录等公共工具
-  src\resource.h                     资源与控件 ID
-  res\app.rc / app.manifest          资源脚本与清单
-  res\7z.dll, res\7za.exe            内嵌的 7-Zip 25.01 (x64) 引擎
-  res\License-7zip.txt                7-Zip 许可（LGPL）
-  res\License-7za.txt                 extra 包许可
-  vendor\CPP\...                     7-Zip 25.01 SDK 头文件（构建用）
-  build.ps1                          构建脚本（MSVC x64）
-  icon.ico                           嵌入 exe 与 GUI 窗口的应用图标
-  tests\run-tests.ps1                自动化测试（检测/解包/应用基线）
-  tests\run-software-tests.ps1       自动化测试（软件检测/升级/并发/界面/便携零残留）
-  .gitignore                         仓库忽略规则（构建产物、测试临时目录、编辑器状态）
-  README.md
-```
+## 界面截图
+
+### 安装包升级
+
+![安装包升级界面](tests/screenshots/01-tab-installer.png)
+
+### 软件检测与升级
+
+![软件检测与升级界面](tests/screenshots/02-tab-software.png)
 
 ## 功能
 
