@@ -120,6 +120,9 @@ try {
     # ------------------------------------------------------------------
     Write-Host "`n== configuration: defaults, template, invalid fallback =="
     # ------------------------------------------------------------------
+    $pkgVersion = (Get-Content (Join-Path (Split-Path (Split-Path $exe)) 'package.json') -Raw | ConvertFrom-Json).version
+    Check ((Get-Item $exe).VersionInfo.ProductVersion -eq $pkgVersion) ('portable exe ProductVersion matches package.json: ' + $pkgVersion)
+
     $missingCfg = Join-Path $work 'does-not-exist.ini'
     $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $missingCfg, '--offline')
     Check ($r.exit -eq 0) 'missing config: exit code 0'
@@ -816,6 +819,7 @@ public static class EbcWin {
         Check ($mainHwnd -ne [IntPtr]::Zero) 'single main window created'
         $ownWindows = [EbcWin]::CountTitlesForPid([uint32]$gui.Id)
         Check ($ownWindows -eq 1) ('software UI embedded in the main window (own top-level windows=' + $ownWindows + ')')
+        Check (([EbcWin]::FindChildById($mainHwnd, 1022)) -ne [IntPtr]::Zero) 'tab-row author/version/GitHub badge present'
 
         # the license dialog button was removed from the toolbar
         Check (([EbcWin]::FindChildById($mainHwnd, 2030)) -eq [IntPtr]::Zero) `

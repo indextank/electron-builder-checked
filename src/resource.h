@@ -1,6 +1,7 @@
 #pragma once
 
 #define IDI_APP          1
+#define IDI_GITHUB       2
 
 #define IDR_7ZDLL        101
 #define IDR_7ZAEXE       102
@@ -28,6 +29,7 @@
 #define IDC_MAIN_TAB         1019  // main window tab control
 #define IDC_PAGE_EXISTING    1020  // tab page: original installer/unpack/apply UI
 #define IDC_PAGE_SOFTWARE    1021  // tab page: software detection/upgrade panel
+#define IDC_HEADER_BADGES    1022  // tab-row right badges: author, version, GitHub icon
 
 // --- software detection / upgrade window --------------------------------
 #define IDC_SW_LIST          2001

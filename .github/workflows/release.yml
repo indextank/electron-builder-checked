@@ -9,8 +9,8 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    name: build / verify / release
+  build-portable-release:
+    name: build portable exe / verify / release
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -27,33 +27,37 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install dependencies
+      - name: Install version-tooling dependencies
         run: npm ci
 
       - name: Verify package version matches tag
         run: npx tsx scripts/check-version-tag.ts
 
-      - name: Typecheck
+      - name: Typecheck version tooling
         run: npm run typecheck
 
       - name: Unit tests
         run: npm test
 
-      - name: Build Windows NSIS installer
-        run: npm run dist
-
-      - name: Verify installer artifact
-        shell: bash
+      - name: Build portable single-file exe
+        shell: pwsh
         run: |
-          set -euo pipefail
-          version=$(node -p "require('./package.json').version")
-          artifact="release/electron-builder-checked-${version}-setup.exe"
-          if [ ! -f "$artifact" ]; then
-            echo "::error::未找到安装包 $artifact"
-            ls -R release || true
-            exit 1
-          fi
-          echo "ARTIFACT=$artifact" >> "$GITHUB_ENV"
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $source = 'bin\electron-builder-checked.exe'
+          $artifact = "electron-builder-checked-$version-portable.exe"
+          if (-not (Test-Path $source)) { throw "missing portable exe $source" }
+          Copy-Item $source $artifact -Force
+          $info = Get-Item $artifact
+          if ($info.Length -ge 20MB) {
+            throw "portable exe unexpectedly large ($($info.Length) bytes); refusing to publish an installer"
+          }
+          if ($info.VersionInfo.ProductVersion -ne $version) {
+            throw "exe ProductVersion '$($info.VersionInfo.ProductVersion)' != package version '$version'"
+          }
+          "ARTIFACT=$artifact" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "portable artifact: $artifact ($($info.Length) bytes, version $version)"
 
       - name: Generate release notes
         shell: bash
@@ -62,7 +66,7 @@ jobs:
           version=$(node -p "require('./package.json').version")
           npx tsx scripts/release-notes.ts "$version" > release-notes.md
           if [ ! -s release-notes.md ]; then
-            echo "::error::发布说明为空"
+            echo "::error::release notes are empty"
             exit 1
           fi
 
@@ -71,7 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::error::缺少 GH_TOKEN（secrets.GITHUB_TOKEN），无法创建 Release"
+            echo "::error::GH_TOKEN missing (secrets.GITHUB_TOKEN)"
             exit 1
           fi
           version=$(node -p "require('./package.json').version")
@@ -82,4 +86,4 @@ jobs:
             gh release create "$tag" --title "$tag" --notes-file release-notes.md
           fi
           gh release upload "$tag" "$ARTIFACT" --clobber
-          echo "已发布 Release $tag 并上传 $ARTIFACT"
+          echo "released $tag with $ARTIFACT"

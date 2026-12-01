@@ -192,10 +192,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 ## 当前构建
 
-- `bin\electron-builder-checked.exe`：4,053,504 字节，SHA-256 `D88CDA21996A394B62A3745F49DDF97A774BB074405ED0DA28C641D9BB4F1DE7`
-- 构建：MSVC x64，`/Brepro` 可复现构建（连续两次构建哈希一致）。
-- 自动化测试：`tests\run-tests.ps1`（两个测试安装包均存在时为 21 项基础检查，含图标、NSIS 与 Inno/Cursor 检测；本机未放置测试安装包时为 14 项）；加 `-Full` 会额外用两种引擎完整解包 NSIS 安装包，并完整解包、校验 Inno 安装包（共 31 项，NSIS 两种引擎各解出 7,811 个文件，Cursor 解出 13,018 个文件）。
-- 软件检测/升级测试：`tests\run-software-tests.ps1`（本机实测 143 项，覆盖内置目录、缺失/非法/旧版配置回退与迁移、单软件失败隔离、版本未知、状态流转、下载失败不进入解包、升级成功刷新版本、临时文件清理、备份可恢复、并发拦截、便携零残留，以及单窗口“两个标签页 / 原界面控件保留 / 列表嵌入”、默认与缩放后无横向滚动条、自定义检测路径弹框居中、仅点击名称文字打开目录、会话内忽略与重新检测、当前版本取产品版本、“当前版本/最新版本”只显示前三位且显示相同时统一显示“已是最新”（不再出现“空闲”）、界面升级后状态栏显示刷新后的新版本；加 `-Online` 会额外验证 Cursor/CodeBuddy/OpenCode/Zed/Trae/EdgeEver/WorkBuddy/Qoder/DeepSeek Harness/Hermes 的在线版本来源，共 164 项）。界面另已通过窗口截图验证（`tests\screenshots\`）：安装包标签页、软件标签页默认列表、加载中、空结果、部分失败、大窗口自适应布局、旧配置迁移、内置目录便携界面；并实测点击软件名称可打开所在文件夹。
+- `bin\electron-builder-checked.exe`：单文件绿色便携 exe（约 3.9 MB），版本由 `package.json` 决定并由 `build.ps1` 写入版本资源、校验一致；本地与 GitHub Actions 产物相同，不生成安装程序。
+- 构建：MSVC x64，`/Brepro` 可复现构建；`build.ps1` 同时生成 `build\ebc_version.h` / `build\version.rc`。
+- 自动化测试：`tests\run-tests.ps1`（两个测试安装包均存在时为 21 项基础检查，含图标、NSIS 与 Inno/Cursor 检测；本机未放置测试安装包时为 14 项）；加 `-Full` 会额外用两种引擎完整解包 NSIS 安装包，并完整解包、校验 Inno 安装包（共 31 项）。
+- 软件检测/升级测试：`tests\run-software-tests.ps1`（本机实测 145 项，覆盖内置目录、版本/tag 一致性、标签行版本/GitHub 徽标、缺失/非法/旧版配置回退与迁移、单软件失败隔离、状态流转、下载失败不进入解包、升级成功刷新版本、临时文件清理、备份可恢复、并发拦截、便携零残留、双标签页与布局、版本展示规则等；加 `-Online` 共 166 项，额外验证各软件在线版本来源）。
+- 界面截图：`tests\screenshots\`（安装包标签页、软件列表、加载中/空结果/部分失败、大窗口、旧配置迁移、便携版版本/GitHub 徽标等）。
 - 可用 `-Installer <路径>`、`-InnoInstaller <路径>` 指定测试安装包；文件不存在时对应测试会跳过。
 - 便携性另已单独验证：把 `LOCALAPPDATA`/`TEMP` 指向全新空目录后启动 GUI（打开软件标签页）、关闭，目标目录无任何文件；CLI 运行后 `%TEMP%` 无 `electron-builder-checked-*` 残留；exe 目录不产生任何新文件。
 
@@ -233,53 +234,44 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 - 绝对便携的直接取舍：忽略状态与本次运行的自定义检测路径不跨重启保存；如需持久化，请保留旧版本或改用 `--config` 显式传入配置。
 - 旧版本（本改造之前）可能在 `%LOCALAPPDATA%\electron-builder-checked\` 留下 `software.ini`、`software-ignore.ini`、`7z.dll`、`licenses\`；当前 exe 不再读取或使用它们，可手动删除该目录。
 
-## Electron 桌面应用（Electron + electron-builder + TypeScript）
+## 版本管理、便携界面与自动发布
 
-仓库原先只有 C++/Win32 便携引擎；本次按“缺少技术栈则补齐”的要求，在同一仓库根目录新增了 Electron + TypeScript 桌面应用，C++ 源码保持不变。
+本仓库的最终交付物**始终是单文件绿色便携 exe**（`bin\electron-builder-checked.exe`，约 3.9 MB），本地 `build.ps1` 与 GitHub Actions 构建出的产物一致，不存在安装版分发包。此前误加的 Electron/NSIS 安装版外壳已移除。
 
-### 目录与脚本
+### 版本号单一来源
 
-```text
-package.json                 Electron 应用与唯一版本来源（version: x.y.z）
-electron/main.ts             主进程：app.getVersion()、IPC、URL 白名单、窗口
-electron/preload.ts          contextBridge 暴露 getVersion / openExternal / 窗口控制
-renderer/index.html + src/   渲染进程界面（标题版本位、标签行作者/GitHub 图标）
-shared/                      IPC 常量、共享类型、URL 白名单、全局 window 声明
-scripts/lib/version.ts       版本解析/递增/提交判定/CHANGELOG 生成（纯函数）
-scripts/release.ts           release:patch|minor|major 发布脚本
-scripts/check-version-tag.ts 校验 package.json 版本与 vX.Y.Z tag 一致
-scripts/release-notes.ts     从 CHANGELOG 生成 Release 说明
-tests/                       Vitest 单元测试与组件状态测试
-.github/workflows/release.yml GitHub Actions 构建与发布
-```
+- `package.json` 的 `version` 是唯一事实来源，严格 `x.y.z`（不允许 `v` 前缀、`1.2`、`1.2.3.4` 或字母）。
+- `build.ps1` 读取该版本并生成 `build\ebc_version.h` 与 `build\version.rc`：exe 的 `ProductVersion`/`FileVersion`、标签行显示的 `vX.Y.Z` 全部来自它；构建结束会校验 exe 版本与 `package.json` 一致，不一致直接失败。
+- `npm run release:patch|minor|major`（`scripts/release.ts`）读取自上一个 tag 以来的提交：存在 `BREAKING CHANGE`/`type!:` 升 major，存在 `feat:` 至少升 minor，否则按请求递增；同步 `package.json`/`package-lock.json`、生成 CHANGELOG 条目、`git commit`、打 `vX.Y.Z` tag。版本解析/递增/判定/CHANGELOG 生成是纯函数，非法版本抛出明确错误。
+- 发布后：`git push origin main --follow-tags`。
 
-常用命令：
+### 便携 exe 界面
+
+- 两个标签页（安装包升级 / 软件检测与升级）保持不变；**标签行最右侧**新增：`作者：indextank`、`vX.Y.Z` 版本号、GitHub 图标，与标签行垂直居中、右侧留白一致。
+- GitHub 图标具备悬停态与键盘焦点（Tab 聚焦，Enter/空格触发），点击通过 `ShellExecute` 打开 `https://github.com/indextank/electron-builder-checked`；成功后 1.2 秒内忽略重复点击，失败弹窗提示，不影响主界面。
+- 版本号在编译期注入自 `package.json`，界面代码不硬编码版本。
+
+本地构建与验证：
 
 ```powershell
 npm ci
 npm run typecheck
 npm test
-npm run build
-npm run dist          # Windows NSIS 安装包 -> release/electron-builder-checked-x.y.z-setup.exe
-npm start             # 构建后启动 Electron 应用
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+# 产物：bin\electron-builder-checked.exe（绿色便携单文件，无安装程序）
 ```
 
-### 版本规则
+### 自动发布流水线
 
-- `package.json` 的 `version` 是**唯一事实来源**；格式严格 `x.y.z`（不允许 `v` 前缀、`1.2`、`1.2.3.4` 或字母）。
-- `npm run release:patch|minor|major`：读取自上一个 tag 以来的提交，存在 `BREAKING CHANGE` 或 `type!:` 时升 major，存在 `feat:` 时至少升 minor，否则按请求/补丁递增；随后更新 `package.json` 与 `package-lock.json`、生成 CHANGELOG 条目、`git commit`、打 `vX.Y.Z` tag。发布后执行 `git push origin main --follow-tags`。
-- tag 固定为 `vX.Y.Z`；安装包名为 `electron-builder-checked-X.Y.Z-setup.exe`；Release 标题为 `vX.Y.Z`。
-- 运行期主进程用 `app.getVersion()` 读取版本，经 preload 暴露为异步接口；构建时通过 Vite/esbuild `define` 注入 `__APP_VERSION__` 作为后备来源，界面代码不硬编码版本字符串。读取失败返回 `{ok:false,error}`，标题版本位隐藏且仅 `console.warn`。
+`.github/workflows/release.yml` 在 push 到 `main` 或 `workflow_dispatch` 时运行，`contents: write`：
 
-### 界面与安全
+1. 检出（含 tag）→ 安装 Node 22 与版本工具依赖；
+2. 校验 `package.json` 版本与当前 `vX.Y.Z` tag 完全一致；
+3. TypeScript strict 类型检查、版本/CHANGELOG 单元测试；
+4. `build.ps1` 构建便携 exe，并校验 exe `ProductVersion` 与 `package.json` 一致、体积小于 20 MB（防止误传安装包）；
+5. 复制为 `electron-builder-checked-X.Y.Z-portable.exe`；
+6. 依据 CHANGELOG 生成发布说明，用 GitHub CLI 创建/更新 `vX.Y.Z` Release 并上传该便携 exe。
 
-- 自定义标题栏左上角：应用标题后紧跟版本号（同一行垂直居中，版本号字号更小、次要色，格式 `vX.Y.Z`）；加载期间标题立即渲染、版本位留空不抖动。
-- 标签行最右侧：`作者：indextank` 与 GitHub 图标；图标带 `aria-label`、可键盘聚焦（Enter/空格）、有悬停态。
-- 版本接口与 `openExternal` 接口在 `shared/contracts.ts` 定义共享类型，`shared/globals.d.ts` 提供 `window.api` 声明；IPC 通道名集中在 `shared/channels.ts`；TypeScript strict、无 `any`。
-- `contextIsolation: true`、`nodeIntegration: false`；渲染进程不能访问 `shell`。主进程仅允许 `openExternal('https://github.com/indextank/electron-builder-checked')`，校验失败或调用失败返回可见提示；点击后短暂禁用按钮防重复打开。
+缺少 `GITHUB_TOKEN`、版本/tag 不一致、依赖安装、类型检查、测试、构建、体积/版本校验或上传失败都会以非零状态退出并输出明确原因。
 
-### 测试与发布流水线
-
-- 单元测试覆盖：版本解析/递增/升级类型判定/CHANGELOG 生成（含非法输入）、URL 白名单；组件测试覆盖标题版本位与作者栏的加载中、成功、失败三种状态，共 39 个用例。
-- GitHub Actions（`.github/workflows/release.yml`）：push 到 `main` 或 `workflow_dispatch` 触发，`contents: write`；依次检出、安装 Node 22 与依赖、校验版本与 tag、类型检查、单元测试、electron-builder 打 NSIS、校验安装包名称、生成发布说明、用 GitHub CLI 创建/更新 `vX.Y.Z` Release 并上传 exe。缺少 token、依赖安装、类型检查、测试、打包或上传失败都会以非零状态退出并输出明确原因。
-
+> 历史说明：v1.0.0–v1.0.4 是早期 Electron 外壳的调试标签（其中仅 v1.0.0 带有旧安装包资产）。当前及后续 Release 只发布上述绿色便携 exe。
