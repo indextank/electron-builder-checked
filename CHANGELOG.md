@@ -2,6 +2,12 @@
 
 本项目遵循语义化版本；版本号以 package.json 的 version 为唯一来源。
 
+## [1.1.1] - 2026-12-01
+
+### Fixed
+
+- fix: other software upgrades are not blocked by a running upgrade
+
 ## [1.1.0] - 2026-12-01
 
 ### Added
