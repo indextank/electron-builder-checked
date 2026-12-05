@@ -41,7 +41,7 @@
    - “删除解包目录”默认选中：应用成功后自动清理解包目录；取消勾选则保留。应用失败不会执行该清理，危险路径会跳过并记录原因。
    - 命令行模式保持原有行为：默认要求目标有 `version.dll`，可通过 `--force` 覆盖。
    - 覆盖前检查目标目录下是否还有进程在运行，若有则拒绝。
-   - 默认覆盖前备份现有应用文件到 `<目标目录>\portable-shim-backup\update-<时间戳>\`（可取消勾选）。
+   - 默认覆盖前备份现有应用文件到 `<目标目录>\portable-shim-backup\update-<时间戳>\`（可取消勾选）。备份最多保留最近 3 份，创建新备份前会自动清理更早的备份（对“安装包升级”与“软件检测与升级”两条升级路径一致生效）。
    - **保留**：`data\`、`version.dll`、`portable.ini`、`portable-shim-backup\`。
    - 不删除新版本中不存在的旧文件（避免误删用户数据）。
 
@@ -52,7 +52,8 @@
    - 当前版本优先取**软件产品版本**而不是内置 VS Code 基线版本：依次读取 `resources\app\product.json` 的 `appVersion`/`productVersion`（如 Trae 3.6.13）、exe 版本资源中的 `ProductVersion`（如 CodeBuddy CN 4.12.4、Kimi Code 1.5.1.0、ZCode 4.0.0.10870）或带预发布后缀的 `FileVersion`（如 DeepSeek Harness 0.2.2-rc.5）；Hermes Desktop 这类无 exe 版本资源、`package.json` 未随包放出的应用，读取 `resources\install-stamp.json`（发布版取 `displayVersion`/`baseVersion`/`tag`；本地构建则用其中 commit 在安装目录上方查找同一 commit 的源码仓库 stamp，如 Hermes 本机 `v0.23.5`）；只有都缺失时才回退到 `package.json`/`app.asar`（该处通常是 VS Code 基线版本，会出现 1.107.1 这类错误值）。最新版本来自官方更新接口/重定向/GitHub releases/latest，取不到时显示“未知”且不阻塞当前版本展示。
    - 只有点击软件名称文字时才打开所在文件夹（点击名称列空白区域或其他列不会触发）；路径不存在或无法打开时提示，不改变列表状态。“自定义检测路径”对话框始终居中显示在当前主窗口上，且**仅本次运行有效**（不写文件）。
    - “忽略”状态只保存在内存：本次运行内被忽略的软件在“重新检测”后也不会重新出现（自动发现同样遵守）；勾选“显示已忽略项”可恢复。关闭程序后忽略状态清空（绝对零残留的直接结果）。
-   - 升级流程：校验下载地址/便携目录/软件状态 → 下载到 `%TEMP%` 唯一临时文件（0~100% 进度条）→ 用现有引擎解包 → 沿用现有备份能力覆盖便携目录 → 刷新当前版本 → 清理临时文件；失败停在可重试状态，覆盖失败保留 `portable-shim-backup` 备份可回滚。
+   - 升级流程：校验下载地址/便携目录/软件状态 → 下载到 `%TEMP%` 唯一临时文件（0~100% 进度条）→ 用现有引擎解包 → 覆盖便携目录 → 刷新当前版本 → 清理临时文件；失败停在可重试状态。
+   - **“自动备份老版本”复选框**（位于“显示已忽略项”之后，默认不勾选）：不勾选时升级直接覆盖便携目录、不做任何备份；勾选后覆盖前先把现有程序备份到 `<便携目录>\portable-shim-backup\update-<时间戳>\`，并**最多保留最近 3 份**——每次备份前自动清理更早的备份。备份保留策略同样适用于“安装包升级”页的“覆盖前备份”；命令行 `software upgrade` 默认仍创建备份（可用 `--no-backup` 关闭）。
    - 升级任务按软件隔离：一次只锁定当前行的按钮；其他软件行仍可正常点击“升级/忽略”，不同软件可以并行升级（每个升级线程各自加载独立的 7z 引擎实例）。同一软件重复点击仍会被拒绝，避免同一目录被并发覆盖。升级过程状态（内部枚举）：空闲/校验中/下载中/解包中/备份中/应用中/成功/失败；按钮展示：升级（浅绿色背景）、进度百分比+进度条、安装中、重试、升级完成，重启后回到初始“升级”。升级成功后自动重新读取并刷新该行的“当前版本”。
    - 升级源覆盖：Qoder CN IDE 使用官方更新接口（`lingma-api.tongyi.aliyun.com` 的 `qodercn/update`，取 `productVersion` 与安装包地址）、Trae 使用官方更新接口（`icube-normal.trae.ai` 的 `check_update`，取 `appVersion` 与分区安装包 URL）、DeepSeek Harness 使用官方更新源 `nightly.yml`（`version` 字段，下载仍为 `dsh-latest`）、Hermes Desktop 用 GitHub `NousResearch/hermes-agent` 的 `releases/latest` 取版本（下载为官方 `Hermes-Setup.exe`）、EdgeEver 使用 GitHub `tianma-if/edgeever` 的 `releases/latest`、WorkBuddy 使用 `workbuddy.cn/v2/update?platform=workbuddy-win32-x64-user` 的 JSON 接口（`version`/`url`）。
    - “当前版本”“最新版本”列默认都只显示前三位（如 `4.0.0.10870` 显示为 `4.0.0`、`5.11.3.43806934` 显示为 `5.11.3`）；带预发布/构建后缀的版本（如 `0.2.2-rc.5`）保持完整。升级判断使用同一“展示版本”比较：当两列显示相同（如 WorkBuddy 的 `5.11.3.0` 与 `5.11.3.43806934` 都显示 `5.11.3`）时按钮显示“已是最新”且不可点击，避免显示相同却仍可升级的错位。
@@ -133,13 +134,14 @@ path1=%LOCALAPPDATA%\Programs\cursor\Cursor.exe
 path2=D:\Common\CodeTools\Cursor\Cursor.exe
 portableDir=       ; 留空=检测到的安装目录
 requireElectron=1
-versionSource=url-redirect   ; static | json-api | url-redirect | github-latest
+versionSource=url-redirect   ; static | json-api | url-redirect | github-latest | web-download
 versionUrl=https://api2.cursor.sh/updates/download/golden/win32-x64-user/cursor/latest
 downloadUrl=https://api2.cursor.sh/updates/download/golden/win32-x64-user/cursor/latest
 ```
 
 - `versionSource=json-api` 时可用 `jsonVersionField`/`jsonUrlField` 指定 JSON/YAML 字段（如 CodeBuddy/WorkBuddy 的 `version`/`url`，DeepSeek Harness 的 `version`）。
 - `versionSource=github-latest` 时填 `versionUrl=.../releases/latest`、`tagPrefix`（如 `v`、`kimi-code-desktop@`）和 `assetTemplate`（可用 `{version}` 占位）；只取版本、下载地址固定时可填 `downloadUrl` 而不填 `assetTemplate`（Hermes 即如此）。
+- `versionSource=web-download` 时 `versionUrl` 指向一个内嵌下载链接的页面（如官网下载页），`assetTemplate` 是带 `{version}` 占位符的完整下载地址模板；程序从页面中提取所有匹配模板的链接，按版本号取最高的作为最新版本和下载地址（ZCode 即如此：其 GitHub releases 更新滞后于官方 CDN）。
 - `versionSource=static` 表示下载地址手工维护、最新版本显示“未知”，但仍可点击升级。
 - `enabled=0` 可从检测列表移除某个内置软件条目。
 - `schemaVersion=2` 表示按本文件完全接管内置软件条目；若该键缺失且文件由旧版程序自动生成（首行带 “electron-builder-checked 软件检测配置” 标记），加载时会把内置条目的**检测路径并入**并用**新版官方升级源**替换旧值（旧版本遗留的 `software.ini` 可作为 `--config` 传入完成迁移，程序本身不再自动读取它）。
@@ -176,8 +178,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 - `bin\electron-builder-checked.exe`：单文件绿色便携 exe（约 3.9 MB），版本由 `package.json` 决定并由 `build.ps1` 写入版本资源、校验一致；本地与 GitHub Actions 产物相同，不生成安装程序。
 - 构建：MSVC x64，`/Brepro` 可复现构建；`build.ps1` 同时生成 `build\ebc_version.h` / `build\version.rc`。
 - 自动化测试：`tests\run-tests.ps1`（两个测试安装包均存在时为 21 项基础检查，含图标、NSIS 与 Inno/Cursor 检测；本机未放置测试安装包时为 14 项）；加 `-Full` 会额外用两种引擎完整解包 NSIS 安装包，并完整解包、校验 Inno 安装包（共 31 项）。
-- 软件检测/升级测试：`tests\run-software-tests.ps1`（本机实测 146 项，覆盖内置目录、版本/tag 一致性、标签行版本/GitHub 徽标、缺失/非法/旧版配置回退与迁移、单软件失败隔离、状态流转、下载失败不进入解包、升级成功刷新版本、临时文件清理、备份可恢复、并发隔离（同软件拦截、不同软件可并行）、便携零残留、双标签页与布局、版本展示规则等；加 `-Online` 共 167 项，额外验证各软件在线版本来源）。
-- 界面截图：`tests\screenshots\`（安装包标签页、软件列表、加载中/空结果/部分失败、大窗口、旧配置迁移、便携版版本/GitHub 徽标等）。
+- 软件检测/升级测试：`tests\run-software-tests.ps1`（本机实测 166 项，覆盖内置目录、版本/tag 一致性、标题栏版本号、左下角作者与右上角 GitHub 图标、缺失/非法/旧版配置回退与迁移、单软件失败隔离、状态流转、更新源临时故障自动重试、备份保留（最多 3 份）与“自动备份老版本”复选框默认态、下载失败不进入解包、升级成功刷新版本、临时文件清理、备份可恢复、并发隔离（同软件拦截、不同软件可并行）、便携零残留、双标签页与布局、版本展示规则等；加 `-Online` 共 193 项，额外验证各软件在线版本来源、全部 GitHub 源在同一轮检测中都给出最新版本、ZCode 从官网取最新版，以及请求是否遵循 Windows 系统代理）。
+- 界面截图：`tests\screenshots\`（安装包标签页、软件列表、加载中/空结果/部分失败、大窗口、旧配置迁移、标题栏版本号与左下角作者等）。
 - 可用 `-Installer <路径>`、`-InnoInstaller <路径>` 指定测试安装包；文件不存在时对应测试会跳过。
 - 便携性另已单独验证：把 `LOCALAPPDATA`/`TEMP` 指向全新空目录后启动 GUI（打开软件标签页）、关闭，目标目录无任何文件；CLI 运行后 `%TEMP%` 无 `electron-builder-checked-*` 残留；exe 目录不产生任何新文件。
 
@@ -203,8 +205,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 - 覆盖升级不删除旧版本遗留文件；如需要干净安装，请先删除目标目录中的应用文件（保留 data 等）再覆盖。
 - 软件检测默认只扫描检测根目录的一层子目录；未列入内置目录且不在检测根目录内的软件，需要通过 `--config` 提供只读配置（`[software.<id>]`，`path1..path8`），程序不会生成配置文件。
 - `versionSource=static` 的软件最新版本显示“未知”，升级使用配置中的固定下载地址；`versionSource=url-redirect` 从下载重定向文件名解析版本，若上游改变了文件名格式会转为“未知”而不是误报。
+- 最新版本需要联网查询，请求遵循 Windows 的系统代理设置（静态代理、PAC 或自动检测），因此需要代理才能访问的更新源（如 GitHub）也能正常解析。查询失败时该行“最新版本”显示“未知”，具体原因见日志或选中该行后下方的详细信息；超时、连接中断、限流等临时故障会在同一轮检测中自动重试一次（整轮最多两次，离线时不会因此多等）。
 - 检测到的“默认安装”与“便携目录”副本会各自成为一行（名称后带“（默认安装）/（便携目录）”），升级只作用于该行对应的目录。
 - 内置目录中的 Kimi Code 来自 GitHub `releases/latest`（当前为 1.5.1），本机安装版本较新时会显示“已是最新”而不会降级；如需跟随其它更新渠道，需通过 `--config` 覆盖。
+- 内置目录中的 ZCode 的最新版本来自官网 `zcode.z.ai` 首页内嵌的 Windows x64 下载链接（取页面中的最高版本）：其 GitHub `releases/latest` 更新滞后于官方渠道（2026-12-02 时 GitHub 仍为 4.0.0，官方已发布 4.1.2）。若官网改版导致链接模板不再匹配，该行“最新版本”会显示“未知”并注明原因，可在日志或详细信息中看到。
 - Trae 更新接口需要客户端标识参数（`mid`/`did`/`uid` 等匿名遥测 ID，现已写入内置目录）并固定用 `appVersion=0.0.1` 查询以始终拿到最新清单；若官方调整接口参数，需要通过 `--config` 覆盖 `versionUrl`。Trae 的安装包 URL 与产品版本来自同一接口（`appVersion` + 分区 `x64` 下载地址）。
 - WorkBuddy 使用官方 `?platform=workbuddy-win32-x64-user` 接口（当前返回 5.11.3.43806934，下载为 `WorkBuddy-win32-x64-user-*.exe`）；本机安装版本为 5.11.3.0，两列均显示为 `5.11.3`，因此按钮显示“已是最新”且不可点击（构建号差异不再触发升级）。
 - 升级判断基于“展示版本”（前三位）。若某软件只更新了第 4 段构建号而前三位不变，界面不会再提供升级；需要强制升级时可使用 `--cli software upgrade <id>` 显式执行。
@@ -222,15 +226,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ### 版本号单一来源
 
 - `package.json` 的 `version` 是唯一事实来源，严格 `x.y.z`（不允许 `v` 前缀、`1.2`、`1.2.3.4` 或字母）。
-- `build.ps1` 读取该版本并生成 `build\ebc_version.h` 与 `build\version.rc`：exe 的 `ProductVersion`/`FileVersion`、标签行显示的 `vX.Y.Z` 全部来自它；构建结束会校验 exe 版本与 `package.json` 一致，不一致直接失败。
+- `build.ps1` 读取该版本并生成 `build\ebc_version.h` 与 `build\version.rc`：exe 的 `ProductVersion`/`FileVersion`、窗口标题显示的 `vX.Y.Z` 全部来自它；构建结束会校验 exe 版本与 `package.json` 一致，不一致直接失败。
 - `npm run release:patch|minor|major`（`scripts/release.ts`）读取自上一个 tag 以来的提交：存在 `BREAKING CHANGE`/`type!:` 升 major，存在 `feat:` 至少升 minor，否则按请求递增；同步 `package.json`/`package-lock.json`、生成 CHANGELOG 条目、`git commit`、打 `vX.Y.Z` tag。版本解析/递增/判定/CHANGELOG 生成是纯函数，非法版本抛出明确错误。
 - 发布后：`git push origin main --follow-tags`。
 
 ### 便携 exe 界面
 
-- 两个标签页（安装包升级 / 软件检测与升级）保持不变；**标签行最右侧**新增：`作者：indextank`、`vX.Y.Z` 版本号、GitHub 图标，与标签行垂直居中、右侧留白一致。
+- 两个标签页（安装包升级 / 软件检测与升级）保持不变。窗口标题为 `electron-builder-checked - Electron 便携升级助手 vX.Y.Z`，版本号紧跟在标题后面；`作者：indextank` 显示在窗口**左下角**的页脚栏（两个标签页都可见）；**标签行最右侧**只保留 GitHub 图标。
+- 页脚栏位于标签控件下方（约 24 像素高），标签控件与页面内容相应缩短，其余布局不变。
 - GitHub 图标具备悬停态与键盘焦点（Tab 聚焦，Enter/空格触发），点击通过 `ShellExecute` 打开 `https://github.com/indextank/electron-builder-checked`；成功后 1.2 秒内忽略重复点击，失败弹窗提示，不影响主界面。
-- 版本号在编译期注入自 `package.json`，界面代码不硬编码版本。
+- 版本号在编译期注入自 `package.json`，标题与界面代码不硬编码版本。
 
 本地构建与验证：
 

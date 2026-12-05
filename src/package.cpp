@@ -267,6 +267,10 @@ bool ExtractPackage(const std::wstring& input, const std::wstring& outDir, int e
 // apply
 // ---------------------------------------------------------------------------
 
+// portable-shim-backup keeps at most this many timestamped backups; older ones
+// are pruned before a new backup is created.
+static const size_t kPortableBackupKeep = 3;
+
 bool ApplyExtracted(const std::wstring& extractedDir, const std::wstring& targetDir,
                     bool allowNoShim, bool backup,
                     const std::function<void(const std::wstring&)>& log,
@@ -292,6 +296,28 @@ bool ApplyExtracted(const std::wstring& extractedDir, const std::wstring& target
 
     if (backup) {
         if (phase) phase(true);
+        // Prune old backups first so the folder keeps at most the recent
+        // kPortableBackupKeep timestamped copies.  Names sort chronologically.
+        const std::wstring backupRoot = JoinPath(targetDir, L"portable-shim-backup");
+        std::vector<std::wstring> previous;
+        WIN32_FIND_DATAW prune;
+        HANDLE ph = FindFirstFileW(FixLongPath(JoinPath(backupRoot, L"update-*")).c_str(), &prune);
+        if (ph != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(prune.cFileName, L".") == 0 || wcscmp(prune.cFileName, L"..") == 0) continue;
+                if (!(prune.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                previous.push_back(prune.cFileName);
+            } while (FindNextFileW(ph, &prune));
+            FindClose(ph);
+        }
+        std::sort(previous.begin(), previous.end(),
+                  [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) > 0; });
+        for (size_t i = kPortableBackupKeep - 1; i < previous.size(); ++i) {
+            std::wstring stale = JoinPath(backupRoot, previous[i]);
+            if (log) log(L"Pruning old backup: " + stale);
+            DeleteTreeBestEffort(stale);
+        }
+
         wchar_t stamp[40];
         SYSTEMTIME st;
         GetLocalTime(&st);

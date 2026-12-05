@@ -12,6 +12,11 @@
 //   * Redirects: WinHTTP is asked to follow them (HttpGetText,
 //     HttpDownloadFile) or explicitly not to (HttpProbeRedirect), so the
 //     Location header of the very first response stays readable.
+//   * Proxy: sessions use WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, i.e. the proxy
+//     the current user configured in Windows (static proxy, PAC or WPAD).
+//     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY only applies the machine-wide WinHTTP
+//     setting, which is "direct access" unless an administrator changed it, so
+//     it silently ignores the system proxy.
 //   * A missing Content-Length (chunked) is reported as total 0 and the stream
 //     is consumed until WinHttpReadData returns 0 bytes.
 //   * No exception ever crosses the public API: allocation failures and
@@ -439,24 +444,35 @@ struct HttpRequest {
     WinHttpHandle connection;
     WinHttpHandle request;   // destroyed first: children before parents
     DWORD status = 0;
+    DWORD errorCode = 0;     // WinHTTP transport error when OpenGet fails
     std::wstring effectiveUrl;
 };
 
 // Opens the session, sends the GET and receives the first response.
 bool OpenGet(const ParsedUrl& parsed, bool followRedirects, int timeoutMs,
              HttpRequest& request, std::wstring& error) {
-    request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    auto fail = [&](DWORD code) {
+        request.errorCode = code;
+        error = HttpTransportError(code);
+        return false;
+    };
+    // Follow the proxy the user configured in Windows (static proxy, PAC or
+    // WPAD).  DEFAULT_PROXY only applies the machine-wide WinHTTP setting,
+    // which is "direct access" by default; hosts that are only reachable
+    // through the system proxy (GitHub behind a local proxy, for example) then
+    // time out intermittently.
+    request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!request.session) {
-        error = HttpTransportError(::GetLastError());
-        return false;
+        // Windows 8.0 and older reject the automatic access type.
+        request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+        if (!request.session) return fail(::GetLastError());
     }
 
     const int timeout = ClampTimeoutMs(timeoutMs);
-    if (!::WinHttpSetTimeouts(request.session.handle, timeout, timeout, timeout, timeout)) {
-        error = HttpTransportError(::GetLastError());
-        return false;
-    }
+    if (!::WinHttpSetTimeouts(request.session.handle, timeout, timeout, timeout, timeout))
+        return fail(::GetLastError());
 
     DWORD policy = followRedirects ? WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
                                    : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -465,19 +481,13 @@ bool OpenGet(const ParsedUrl& parsed, bool followRedirects, int timeoutMs,
                              &policy, sizeof(policy));
     request.connection.Reset(::WinHttpConnect(request.session.handle, parsed.host.c_str(),
                                               parsed.port, 0));
-    if (!request.connection) {
-        error = HttpTransportError(::GetLastError());
-        return false;
-    }
+    if (!request.connection) return fail(::GetLastError());
 
     request.request.Reset(::WinHttpOpenRequest(
         request.connection.handle, L"GET", parsed.target.c_str(), nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
         static_cast<DWORD>(parsed.secure ? WINHTTP_FLAG_SECURE : 0)));
-    if (!request.request) {
-        error = HttpTransportError(::GetLastError());
-        return false;
-    }
+    if (!request.request) return fail(::GetLastError());
     (void)::WinHttpSetOption(request.request.handle, WINHTTP_OPTION_REDIRECT_POLICY,
                              &policy, sizeof(policy));
     // Ask for an uncompressed body so Content-Length matches the byte count and
@@ -486,18 +496,10 @@ bool OpenGet(const ParsedUrl& parsed, bool followRedirects, int timeoutMs,
                                      static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
 
     if (!::WinHttpSendRequest(request.request.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                              WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-        error = HttpTransportError(::GetLastError());
-        return false;
-    }
-    if (!::WinHttpReceiveResponse(request.request.handle, nullptr)) {
-        error = HttpTransportError(::GetLastError());
-        return false;
-    }
-    if (!QueryStatus(request.request.handle, request.status)) {
-        error = HttpTransportError(::GetLastError());
-        return false;
-    }
+                              WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
+        return fail(::GetLastError());
+    if (!::WinHttpReceiveResponse(request.request.handle, nullptr)) return fail(::GetLastError());
+    if (!QueryStatus(request.request.handle, request.status)) return fail(::GetLastError());
     request.effectiveUrl = QueryStringOption(request.request.handle, WINHTTP_OPTION_URL);
     return true;
 }
@@ -869,6 +871,29 @@ bool HttpUrlLooksUsable(const std::wstring& url) {
 }
 
 // ---------------------------------------------------------------------------
+// Retry classification
+// ---------------------------------------------------------------------------
+
+bool HttpErrorIsTransient(DWORD errorCode) {
+    // ERROR_WINHTTP_CONNECTION_RESET (12031) has no macro in the SDK headers.
+    constexpr DWORD kWinHttpConnectionReset = 12031;
+    switch (errorCode) {
+    case ERROR_WINHTTP_TIMEOUT:
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+    case ERROR_WINHTTP_CANNOT_CONNECT:
+    case ERROR_WINHTTP_CONNECTION_ERROR:
+    case kWinHttpConnectionReset:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool HttpStatusIsTransient(DWORD status) {
+    return status == 408 || status == 429 || (status >= 500 && status <= 599);
+}
+
+// ---------------------------------------------------------------------------
 // Text / redirect probe
 // ---------------------------------------------------------------------------
 
@@ -891,6 +916,7 @@ bool HttpGetText(const std::wstring& url, HttpTextResult& result, int timeoutMs)
         std::wstring error;
         if (!OpenGet(parsed, /*followRedirects=*/true, timeoutMs, request, error)) {
             result.error = error;
+            result.errorCode = request.errorCode;
             return false;
         }
         result.status = request.status;
@@ -949,6 +975,7 @@ bool HttpProbeRedirect(const std::wstring& url, HttpTextResult& result, int time
         std::wstring error;
         if (!OpenGet(parsed, /*followRedirects=*/false, timeoutMs, request, error)) {
             result.error = error;
+            result.errorCode = request.errorCode;
             return false;
         }
         result.status = request.status;

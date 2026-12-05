@@ -1,0 +1,44 @@
+{
+  "schemaVersion": "mimosa-finding-ledger-batch/v1",
+  "batchId": "stop-20261202T063006789Z-34052-464861f08b5d",
+  "runId": "20261202T063006789Z-34052-464861f08b5d",
+  "runStatus": "completed",
+  "coverage": {
+    "status": "complete",
+    "reasons": []
+  },
+  "source": {
+    "component": "zcode-hook",
+    "operationId": "Stop"
+  },
+  "revision": "99d5368344d3a7d5c7e9365c3d4ef68720f5dd26",
+  "diffHash": "36e460c7ddaa1aaba568b89e1e6987a7933fd60023d47c701f543632a4bb914c",
+  "rulesVersion": "unavailable",
+  "sessionHash": "bc1e676b61fe670898ca009e7a0d670346991d94422238c4e511dc545a8a4f46",
+  "reportRef": ".mimosa/reports/task-review-sess_963654ec-4896-484c-a06f-6ce52f18a6b3-20261202T063006789Z-34052-464861f08b5d.json",
+  "events": [],
+  "observedFindingIds": [],
+  "verifiedFiles": [
+    {
+      "file": "src/resource.h",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "src/package.cpp",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "src/softwareui.cpp",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "src/upgrade.cpp",
+      "direct": "complete",
+      "projectContext": "partial"
+    }
+  ],
+  "recordedAt": "2026-12-02T06:30:07.129Z"
+}

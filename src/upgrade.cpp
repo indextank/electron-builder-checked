@@ -360,6 +360,7 @@ UpgradeResult RunSoftwareUpgrade(const UpgradeRequest& req,
 
     // ---- backup + apply -------------------------------------------------
     emit(req.backup ? UpgradeState::BackingUp : UpgradeState::Applying, 0);
+    if (log && !req.backup) log(L"[升级] 未启用自动备份，将直接覆盖便携目录");
     std::wstring applyError;
     ApplyPhaseFn phase = [&](bool backingUp) {
         emit(backingUp ? UpgradeState::BackingUp : UpgradeState::Applying, 0);

@@ -128,6 +128,7 @@ const wchar_t* VersionSourceToken(VersionSourceKind s) {
     case VersionSourceKind::JsonApi: return L"json-api";
     case VersionSourceKind::UrlRedirect: return L"url-redirect";
     case VersionSourceKind::GitHubLatest: return L"github-latest";
+    case VersionSourceKind::WebDownloadLinks: return L"web-download";
     }
     return L"static";
 }
@@ -139,6 +140,8 @@ bool ParseVersionSourceKind(const std::wstring& token, VersionSourceKind& out) {
     if (t == L"json" || t == L"json-api" || t == L"jsonapi") { out = VersionSourceKind::JsonApi; return true; }
     if (t == L"redirect" || t == L"url-redirect") { out = VersionSourceKind::UrlRedirect; return true; }
     if (t == L"github" || t == L"github-latest") { out = VersionSourceKind::GitHubLatest; return true; }
+    if (t == L"web" || t == L"web-download" || t == L"html" || t == L"html-download")
+    { out = VersionSourceKind::WebDownloadLinks; return true; }
     return false;
 }
 
@@ -352,13 +355,18 @@ DetectionConfig BuildDefaultConfig() {
     }
 
     {
+        // GitHub releases for ZCode lag behind the official CDN (GitHub 4.0.0 vs
+        // official 4.1.2).  The official homepage embeds the current download link
+        // of every platform; the Windows x64 link yields the newest version and the
+        // download URL in one step.
         SoftwareConfigEntry e = MakeEntry(
             L"zcode", L"ZCode",
             both(L"ZCode\\ZCode.exe", L"ZCode\\ZCode.exe"),
-            VersionSourceKind::GitHubLatest,
-            L"https://github.com/zai-org/ZCode/releases/latest", L"");
-        e.tagPrefix = L"v";
-        e.assetTemplate = L"ZCode-{version}-win-x64.exe";
+            VersionSourceKind::WebDownloadLinks,
+            L"https://zcode.z.ai/",
+            L"");
+        e.assetTemplate = L"https://cdn-zcode.z.ai/zcode/electron/releases/{version}/windows-x64/ZCode-{version}-win-x64.exe";
+        e.note = L"ZCode 最新版本来自官网 zcode.z.ai 首页的 Windows x64 下载链接（GitHub releases 更新滞后于官方渠道）。";
         cfg.software.push_back(e);
     }
 

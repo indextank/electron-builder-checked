@@ -64,6 +64,7 @@ enum class VersionSourceKind {
     JsonApi,        // 版本接口返回 JSON（字段可配置）
     UrlRedirect,    // 下载地址重定向后从文件名/路径解析版本
     GitHubLatest,   // GitHub releases/latest 重定向到 tag，再拼下载地址
+    WebDownloadLinks, // 版本页面（官网）内嵌下载链接，按链接模板取最高版本
 };
 
 // Machine tokens used by the CLI and tests (ASCII, stable).
@@ -161,6 +162,7 @@ struct VersionFeedResult {
     std::wstring tag;              // GitHub 完整 tag（含前缀）
     std::wstring source;           // 来源说明
     std::wstring error;
+    bool transient = false;        // 临时故障（超时/连接中断/限流等），重试一次通常即可恢复
 };
 
 // Which button the action cell must render for a row (single source of truth for

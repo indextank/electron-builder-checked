@@ -22,6 +22,7 @@ struct HttpTextResult {
     std::wstring effectiveUrl;   // final URL (after redirects, or the local file path)
     std::wstring contentType;
     std::wstring error;          // Chinese, user facing
+    DWORD errorCode = 0;         // WinHTTP transport error code behind `error` (0 = none)
 };
 
 // GET a text resource.  Redirects are followed.  `file://`/local paths are read
@@ -56,3 +57,9 @@ bool HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
 bool HttpIsLocalUrl(const std::wstring& url);                 // file:// or plain path
 std::wstring HttpLocalPathFromUrl(const std::wstring& url);    // decoded path, empty when not local
 bool HttpUrlLooksUsable(const std::wstring& url);              // http(s):// or existing local file
+
+// Retry classification.  A transport failure that usually clears up by itself
+// (timeout, connection reset, DNS hiccup) or an HTTP status that is worth one
+// retry (408, 429, 5xx) must not be treated like a permanently broken feed.
+bool HttpErrorIsTransient(DWORD errorCode);
+bool HttpStatusIsTransient(DWORD status);

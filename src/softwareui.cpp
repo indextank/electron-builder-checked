@@ -36,6 +36,7 @@ HWND g_hint = nullptr;
 HWND g_btnRefresh = nullptr;
 HWND g_btnPaths = nullptr;
 HWND g_chkShowIgnored = nullptr;
+HWND g_chkAutoBackup = nullptr;   // 自动备份老版本（默认不勾选=直接覆盖不备份）
 HFONT g_font = nullptr;
 HINSTANCE g_inst = nullptr;
 bool g_classRegistered = false;
@@ -264,6 +265,7 @@ void UpdateToolbar() {
     if (g_btnRefresh) EnableWindow(g_btnRefresh, !busy);
     if (g_btnPaths) EnableWindow(g_btnPaths, !busy);
     if (g_chkShowIgnored) EnableWindow(g_chkShowIgnored, !busy);
+    if (g_chkAutoBackup) EnableWindow(g_chkAutoBackup, !busy);
 }
 
 void ApplyDetectionStatusToUi() {
@@ -620,7 +622,9 @@ void StartUpgrade(int index) {
 
     UpgradeRequest req;
     req.row = row;
-    req.backup = true;
+    // 备份由“自动备份老版本”复选框控制：默认直接覆盖，勾选后先备份原程序再覆盖。
+    req.backup = g_chkAutoBackup &&
+                 SendMessageW(g_chkAutoBackup, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const SoftwareConfigEntry* entry = nullptr;
     for (const auto& e : g_config.software) {
         if (_wcsicmp(e.id.c_str(), row.id.c_str()) == 0) { entry = &e; break; }
@@ -646,7 +650,8 @@ void StartUpgrade(int index) {
     UpdateToolbar();
     SetProgressMode(false, 0);
     SetStatus(L"正在升级：" + row.name + L"（校验中）");
-    AppendLog(L"开始升级: " + row.name + L"（" + row.exePath + L"）");
+    AppendLog(L"开始升级: " + row.name + L"（" + row.exePath + L"）" +
+              (req.backup ? L"，已启用老版本备份" : L"，未备份（可直接覆盖）"));
 
     UpgradeThreadArg* arg = new UpgradeThreadArg();
     arg->req = req;
@@ -952,6 +957,7 @@ void LayoutPanel(int width, int height) {
     if (g_btnRefresh) MoveWindow(g_btnRefresh, 12, kToolbarY, 104, 28, TRUE);
     if (g_btnPaths) MoveWindow(g_btnPaths, 124, kToolbarY, 150, 28, TRUE);
     if (g_chkShowIgnored) MoveWindow(g_chkShowIgnored, 282, kToolbarY + 4, 130, 24, TRUE);
+    if (g_chkAutoBackup) MoveWindow(g_chkAutoBackup, 424, kToolbarY + 4, 160, 24, TRUE);
     if (g_progress) MoveWindow(g_progress, 12, kProgressY, inner, 10, TRUE);
 
     int statusH = 22;
@@ -1002,6 +1008,12 @@ void OnCreate(HWND hwnd) {
                                        kToolbarY + 4, 130, 24, hwnd,
                                        (HMENU)(INT_PTR)IDC_SW_SHOWIGNORED, g_inst, nullptr);
     if (g_font) SendMessageW(g_chkShowIgnored, WM_SETFONT, (WPARAM)g_font, TRUE);
+    // 默认不勾选：升级直接覆盖便携目录，不做备份；勾选后先备份原程序再覆盖。
+    g_chkAutoBackup = CreateWindowExW(0, L"BUTTON", L"自动备份老版本",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 424,
+                                      kToolbarY + 4, 160, 24, hwnd,
+                                      (HMENU)(INT_PTR)IDC_SW_AUTOBACKUP, g_inst, nullptr);
+    if (g_font) SendMessageW(g_chkAutoBackup, WM_SETFONT, (WPARAM)g_font, TRUE);
 
     g_progress = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE,
                                  12, kProgressY, 600, 10, hwnd, (HMENU)(INT_PTR)IDC_SW_PROGRESS, g_inst,
@@ -1255,6 +1267,7 @@ LRESULT CALLBACK SoftwareWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_btnRefresh = nullptr;
         g_btnPaths = nullptr;
         g_chkShowIgnored = nullptr;
+        g_chkAutoBackup = nullptr;
         g_panelStarted = false;
         return 0;
     default:

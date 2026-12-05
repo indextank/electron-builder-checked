@@ -123,6 +123,52 @@ std::wstring GitHubBaseUrl(const std::wstring& versionUrl) {
     return url;
 }
 
+// Splits a download-link template at its {version} placeholders.
+std::vector<std::wstring> SplitLinkTemplate(const std::wstring& assetTemplate) {
+    std::vector<std::wstring> parts;
+    size_t start = 0;
+    for (;;) {
+        size_t hit = assetTemplate.find(L"{version}", start);
+        if (hit == std::wstring::npos) { parts.push_back(assetTemplate.substr(start)); break; }
+        parts.push_back(assetTemplate.substr(start, hit - start));
+        start = hit + 9;   // "{version}" is nine characters
+    }
+    return parts;
+}
+
+// Matches the template parts against the text starting at `begin`.  Every
+// {version} placeholder matches a run of digits and dots, and all placeholders
+// in one match must capture the same text.  Returns the end of the match
+// (begin itself when there is no match) and the captured version.
+size_t MatchLinkTemplate(const std::wstring& text, size_t begin,
+                         const std::vector<std::wstring>& parts, std::wstring& version) {
+    static const std::wstring kVersionChars = L"0123456789.";
+    size_t pos = begin + parts[0].size();
+    version.clear();
+    for (size_t i = 1; i < parts.size(); ++i) {
+        size_t runEnd = pos;
+        while (runEnd < text.size() &&
+               kVersionChars.find(text[runEnd]) != std::wstring::npos)
+            ++runEnd;
+        // Backtrack greedily: the run may have swallowed leading digits/dots of
+        // the following literal.
+        while (runEnd > pos) {
+            if (text.compare(runEnd, parts[i].size(), parts[i]) == 0) break;
+            --runEnd;
+        }
+        if (runEnd == pos) return begin;                           // no version captured
+        std::wstring captured = text.substr(pos, runEnd - pos);
+        if (version.empty()) version = captured;
+        else if (version != captured) return begin;                // placeholders disagree
+        pos = runEnd + parts[i].size();
+    }
+    if (version.empty() || version.find_first_not_of(kVersionChars) != std::wstring::npos)
+        return begin;
+    return pos;
+}
+
+constexpr DWORD kFeedRetryDelayMs = 400;
+
 }  // namespace
 
 bool ResolveLatestVersion(const SoftwareConfigEntry& entry, VersionFeedResult& out, const LogFn& log) {
@@ -143,6 +189,7 @@ bool ResolveLatestVersion(const SoftwareConfigEntry& entry, VersionFeedResult& o
         HttpTextResult probe;
         if (!HttpProbeRedirect(entry.versionUrl, probe)) {
             out.error = probe.error.empty() ? L"版本探测失败" : probe.error;
+            out.transient = HttpErrorIsTransient(probe.errorCode);
             if (log) log(L"[版本] " + entry.name + L": " + out.error);
             return false;
         }
@@ -170,6 +217,7 @@ bool ResolveLatestVersion(const SoftwareConfigEntry& entry, VersionFeedResult& o
         HttpTextResult resp;
         if (!HttpGetText(entry.versionUrl, resp)) {
             out.error = resp.error.empty() ? L"版本接口请求失败" : resp.error;
+            out.transient = HttpErrorIsTransient(resp.errorCode) || HttpStatusIsTransient(resp.status);
             if (log) log(L"[版本] " + entry.name + L": " + out.error);
             return false;
         }
@@ -198,6 +246,7 @@ bool ResolveLatestVersion(const SoftwareConfigEntry& entry, VersionFeedResult& o
         HttpTextResult probe;
         if (!HttpProbeRedirect(entry.versionUrl, probe)) {
             out.error = probe.error.empty() ? L"GitHub 版本探测失败" : probe.error;
+            out.transient = HttpErrorIsTransient(probe.errorCode);
             if (log) log(L"[版本] " + entry.name + L": " + out.error);
             return false;
         }
@@ -238,6 +287,50 @@ bool ResolveLatestVersion(const SoftwareConfigEntry& entry, VersionFeedResult& o
         if (log) log(L"[版本] " + entry.name + L": " + version + L"（" + out.source + L"）");
         return true;
     }
+    case VersionSourceKind::WebDownloadLinks: {
+        if (entry.versionUrl.empty() || entry.assetTemplate.empty()) {
+            out.error = L"未配置版本页面地址或下载链接模板";
+            return false;
+        }
+        HttpTextResult resp;
+        if (!HttpGetText(entry.versionUrl, resp)) {
+            out.error = resp.error.empty() ? L"版本页面请求失败" : resp.error;
+            out.transient = HttpErrorIsTransient(resp.errorCode) || HttpStatusIsTransient(resp.status);
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        std::vector<std::wstring> parts = SplitLinkTemplate(entry.assetTemplate);
+        if (parts.size() < 2) {
+            out.error = L"下载链接模板缺少 {version} 占位符";
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        // The page embeds the download link of every released version (and often
+        // several times over); the newest one is the latest release.
+        const std::wstring& body = resp.bodyText;
+        std::wstring bestVersion, bestUrl;
+        for (size_t pos = body.find(parts.front()); pos != std::wstring::npos;
+             pos = body.find(parts.front(), pos + 1)) {
+            std::wstring version;
+            size_t end = MatchLinkTemplate(body, pos, parts, version);
+            if (end == pos) continue;
+            if (bestVersion.empty() || CompareVersions(version, bestVersion) > 0) {
+                bestVersion = version;
+                bestUrl = body.substr(pos, end - pos);
+            }
+        }
+        if (bestVersion.empty()) {
+            out.error = L"版本页面中未找到匹配下载链接模板的地址";
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        out.latest = bestVersion;
+        out.downloadUrl = bestUrl;
+        out.source = L"官网下载页";
+        out.ok = true;
+        if (log) log(L"[版本] " + entry.name + L": " + bestVersion + L"（" + out.source + L"）");
+        return true;
+    }
     }
     out.error = L"未知的版本来源类型";
     return false;
@@ -258,6 +351,8 @@ bool HasUpgradeSource(const SoftwareConfigEntry& e) {
         return !e.versionUrl.empty() || !e.downloadUrl.empty();
     case VersionSourceKind::GitHubLatest:
         return !e.versionUrl.empty() && (!e.assetTemplate.empty() || !e.downloadUrl.empty());
+    case VersionSourceKind::WebDownloadLinks:
+        return !e.versionUrl.empty() && !e.assetTemplate.empty();
     }
     return false;
 }
@@ -502,6 +597,10 @@ DetectionStatus DetectSoftware(const DetectionConfig& config,
             };
             std::mutex resultMutex;
             std::atomic<size_t> next{ 0 };
+            // Retries are budgeted per detection pass: the first two transient
+            // failures get a second attempt, after that the network is treated
+            // as down so an offline machine does not wait twice for every feed.
+            std::atomic<int> transientRetries{ 0 };
             size_t workers = std::min<size_t>(wanted.size(), 4);
             std::vector<std::thread> threads;
             for (size_t t = 0; t < workers; ++t) {
@@ -513,6 +612,14 @@ DetectionStatus DetectSoftware(const DetectionConfig& config,
                         auto it = entriesById.find(wanted[i]);
                         if (it == entriesById.end()) continue;
                         ResolveLatestVersion(*it->second, feed, safeLog);
+                        // One timeout or connection reset must not turn a row into
+                        // "未知" (and wrongly offer an upgrade) when the feed is
+                        // otherwise reachable.
+                        if (!feed.ok && feed.transient && transientRetries.fetch_add(1) < 2) {
+                            safeLog(L"[版本] " + it->second->name + L": 临时故障，正在重试...");
+                            Sleep(kFeedRetryDelayMs);
+                            ResolveLatestVersion(*it->second, feed, safeLog);
+                        }
                         std::lock_guard<std::mutex> lock(resultMutex);
                         feeds[wanted[i]] = feed;
                     }

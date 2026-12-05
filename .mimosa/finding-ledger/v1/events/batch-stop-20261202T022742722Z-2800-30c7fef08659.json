@@ -1,0 +1,69 @@
+{
+  "schemaVersion": "mimosa-finding-ledger-batch/v1",
+  "batchId": "stop-20261202T022742722Z-2800-30c7fef08659",
+  "runId": "20261202T022742722Z-2800-30c7fef08659",
+  "runStatus": "inconclusive",
+  "coverage": {
+    "status": "partial",
+    "reasons": [
+      {
+        "code": "baseline_partial",
+        "stage": "baseline",
+        "target": ".",
+        "detail": "baseline capture had enumeration or snapshot errors",
+        "affectsCompletion": true
+      },
+      {
+        "code": "project_check_failed",
+        "stage": "baseline",
+        "target": ".",
+        "detail": "baseline_partial: baseline capture had enumeration or snapshot errors",
+        "affectsCompletion": true
+      }
+    ]
+  },
+  "source": {
+    "component": "zcode-hook",
+    "operationId": "Stop"
+  },
+  "revision": "99d5368344d3a7d5c7e9365c3d4ef68720f5dd26",
+  "diffHash": "ef8cf279ae621547bcc17ed7c541b984ba3aec6381db2fc6cf4dfbe07d023245",
+  "rulesVersion": "unavailable",
+  "sessionHash": "bc1e676b61fe670898ca009e7a0d670346991d94422238c4e511dc545a8a4f46",
+  "reportRef": ".mimosa/reports/task-review-sess_963654ec-4896-484c-a06f-6ce52f18a6b3-20261202T022742722Z-2800-30c7fef08659.json",
+  "events": [],
+  "observedFindingIds": [],
+  "verifiedFiles": [
+    {
+      "file": "src/http.cpp",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "src/http.h",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "src/software.h",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "src/detect.cpp",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "src/main.cpp",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "src/resource.h",
+      "direct": "complete",
+      "projectContext": "partial"
+    }
+  ],
+  "recordedAt": "2026-12-02T02:27:43.075Z"
+}

@@ -1,0 +1,308 @@
+{
+  "schema_version": "mimosa-task-review/v2",
+  "run_id": "20261202T022742722Z-2800-30c7fef08659",
+  "run_status": "inconclusive",
+  "errors": [
+    {
+      "stage": "baseline",
+      "target": ".",
+      "reason": "baseline_partial: baseline capture had enumeration or snapshot errors"
+    }
+  ],
+  "coverage": {
+    "schema_version": "mimosa-hook-coverage/v1",
+    "status": "partial",
+    "scope": "hook_observed_diff",
+    "baseline": {
+      "complete": false,
+      "captured_files": 31,
+      "candidate_limit": 5000,
+      "truncated": false,
+      "enumeration_error_count": 0,
+      "snapshot_error_count": 8,
+      "compensated_target_count": 6
+    },
+    "change_tracking": {
+      "touched_observed": 6,
+      "touched_retained": 6,
+      "truncated": false,
+      "bash_mutation": true,
+      "bash_discovered": 6,
+      "bash_discovery_limit": 80,
+      "bash_discovery_truncated": false
+    },
+    "candidates": {
+      "eligible_files": 6,
+      "selected_files": 6,
+      "limit": 20,
+      "truncated": false
+    },
+    "scanning": {
+      "required_files": 6,
+      "scanned_files": 6,
+      "skipped_files": 0,
+      "failed_files": 0,
+      "project_checks_required": 0,
+      "project_checks_completed": 0
+    },
+    "notification": {
+      "eligible_findings": 0,
+      "detailed_findings": 0,
+      "detail_limit": 3,
+      "truncated": false
+    },
+    "reason_counts": {
+      "baseline_partial": 1,
+      "project_check_failed": 1
+    },
+    "reasons": [
+      {
+        "code": "baseline_partial",
+        "stage": "baseline",
+        "target": ".",
+        "detail": "baseline capture had enumeration or snapshot errors",
+        "affects_completion": true
+      },
+      {
+        "code": "project_check_failed",
+        "stage": "baseline",
+        "target": ".",
+        "detail": "baseline_partial: baseline capture had enumeration or snapshot errors",
+        "affects_completion": true
+      }
+    ],
+    "reasons_truncated": false
+  },
+  "generated_at": "2026-12-02T02:27:42.722Z",
+  "session_id": "sess_963654ec-4896-484c-a06f-6ce52f18a6b3",
+  "target": ".",
+  "revision": "99d5368344d3a7d5c7e9365c3d4ef68720f5dd26",
+  "rules_version": "unavailable",
+  "diff_hash": "ef8cf279ae621547bcc17ed7c541b984ba3aec6381db2fc6cf4dfbe07d023245",
+  "diff": {
+    "algorithm": "sha256",
+    "changed_file_count": 6,
+    "changed_files": [
+      {
+        "file": "src/detect.cpp",
+        "ranges": [
+          {
+            "start": 126,
+            "end": 127
+          },
+          {
+            "start": 148,
+            "end": 148
+          },
+          {
+            "start": 176,
+            "end": 176
+          },
+          {
+            "start": 205,
+            "end": 205
+          },
+          {
+            "start": 510,
+            "end": 513
+          },
+          {
+            "start": 525,
+            "end": 532
+          }
+        ],
+        "before_hash": "b8480aa3978ef7f2b365cd2e219a590b4f0bc43013663fb7fed2a58a8a4206ff",
+        "after_hash": "d4b20fc21eb7d812b2b77277e48eb190bb5f359559aa6e60ef9da03df83c2b07"
+      },
+      {
+        "file": "src/http.cpp",
+        "ranges": [
+          {
+            "start": 15,
+            "end": 19
+          },
+          {
+            "start": 447,
+            "end": 447
+          },
+          {
+            "start": 454,
+            "end": 464
+          },
+          {
+            "start": 467,
+            "end": 470
+          },
+          {
+            "start": 474,
+            "end": 475
+          },
+          {
+            "start": 484,
+            "end": 484
+          },
+          {
+            "start": 490,
+            "end": 490
+          },
+          {
+            "start": 499,
+            "end": 502
+          },
+          {
+            "start": 873,
+            "end": 895
+          },
+          {
+            "start": 919,
+            "end": 919
+          },
+          {
+            "start": 978,
+            "end": 978
+          }
+        ],
+        "before_hash": "ccbe96b44b285afe838c5cab54eaf6e1cbd4516c373e4fc817693d1b1e495f95",
+        "after_hash": "cb4b01a1bfe34c247b05ebcebdf8fa4a518916dab7e3cdaff05bd1e16292f286"
+      },
+      {
+        "file": "src/http.h",
+        "ranges": [
+          {
+            "start": 25,
+            "end": 25
+          },
+          {
+            "start": 60,
+            "end": 65
+          }
+        ],
+        "before_hash": "61390673632b8a931339b65c7492d2644dc127decb7dfcb745d6d4ed22adf619",
+        "after_hash": "645f5f39b19673fced83c41fed6f9d06ccdb12981d3a4e9620ddeec9b096cbc3"
+      },
+      {
+        "file": "src/main.cpp",
+        "ranges": [
+          {
+            "start": 203,
+            "end": 204
+          },
+          {
+            "start": 671,
+            "end": 672
+          },
+          {
+            "start": 675,
+            "end": 678
+          },
+          {
+            "start": 845,
+            "end": 846
+          },
+          {
+            "start": 848,
+            "end": 848
+          },
+          {
+            "start": 860,
+            "end": 860
+          },
+          {
+            "start": 862,
+            "end": 862
+          },
+          {
+            "start": 865,
+            "end": 866
+          },
+          {
+            "start": 976,
+            "end": 977
+          },
+          {
+            "start": 1025,
+            "end": 1034
+          },
+          {
+            "start": 1136,
+            "end": 1136
+          }
+        ],
+        "before_hash": "ad9ec0e02925f593ebff5defa555b21984cbe494cdf05313f7c5ed130a7fc80b",
+        "after_hash": "0410c9d66cb95be44ad68d2522a7b5d64acdac600c66e4885193fcc05b9bb673"
+      },
+      {
+        "file": "src/resource.h",
+        "ranges": [
+          {
+            "start": 32,
+            "end": 33
+          }
+        ],
+        "before_hash": "a6746cd61e012cfc1c08f09b90d80316b8a516f70d2b6d0ef20e522049a33854",
+        "after_hash": "0e0a1cecc15f18bd9aec2052e1a028cdb64c051ecffeef95c4617c4d145a41c7"
+      },
+      {
+        "file": "src/software.h",
+        "ranges": [
+          {
+            "start": 164,
+            "end": 164
+          }
+        ],
+        "before_hash": "7425215ced1df3677ff33f96738491ff49496fdba402f80040f481d3c138c5c8",
+        "after_hash": "415fc91fb11023061caf62d280744e2aec525d73af3412f82fdc092be5427f08"
+      }
+    ]
+  },
+  "timing": {
+    "started_at": "2026-12-02T02:27:41.413Z",
+    "completed_at": "2026-12-02T02:27:42.722Z",
+    "duration_ms": 1309,
+    "measurement": "hook_wall_clock"
+  },
+  "tokens": {
+    "input": 0,
+    "output": 0,
+    "total": 0,
+    "model_calls": 0,
+    "measurement": "known-zero"
+  },
+  "telemetry": {
+    "schemaVersion": "mimosa-gate-telemetry/v1",
+    "profile": "gate",
+    "operation": "Stop",
+    "outcome": "partial/INCONCLUSIVE",
+    "latencyMs": 1309,
+    "peakMemoryBytes": 148971520,
+    "memoryMeasurement": "max-observed-process-rss",
+    "scannedFiles": 6,
+    "cache": {
+      "hits": 0,
+      "misses": 0,
+      "measurement": "not-applicable"
+    },
+    "denyCount": 0,
+    "tokens": {
+      "input": 0,
+      "output": 0,
+      "total": 0,
+      "modelCalls": 0,
+      "measurement": "known-zero"
+    }
+  },
+  "finding_count": 0,
+  "rewake_finding_count": 0,
+  "evidence_boundary": {
+    "scan": "candidate",
+    "static_fix_verification": "observed_static_only",
+    "runtime_verification": "not_performed"
+  },
+  "finding_events": [],
+  "findings": [],
+  "artifacts": {
+    "immutable_report": ".mimosa/reports/task-review-sess_963654ec-4896-484c-a06f-6ce52f18a6b3-20261202T022742722Z-2800-30c7fef08659.json",
+    "latest_report": ".mimosa/reports/task-review-sess_963654ec-4896-484c-a06f-6ce52f18a6b3.json",
+    "history_summary": ".mimosa/history/run-20261202T022742722Z-2800-30c7fef08659.json"
+  }
+}

@@ -200,7 +200,8 @@ static std::wstring g_guiConfigPath;  // optional read-only --config <file> for 
 static HWND g_editInput, g_editOut, g_editTarget, g_btnInput, g_btnOut, g_btnTarget;
 static HWND g_btnDetect, g_btnExtract, g_btnApply;
 static HWND g_tab, g_pageExisting, g_pageSoftware, g_softwarePanel;
-static HWND g_headerBadges;              // author + version + GitHub icon on the tab row
+static HWND g_headerBadges;              // GitHub icon on the tab row (top-right)
+static HWND g_authorLabel;               // "作者：indextank" in the window footer (bottom-left)
 static HICON g_githubIcon = nullptr;
 static bool g_githubHover = false;
 static bool g_githubTracking = false;
@@ -667,10 +668,14 @@ static void LayoutExistingPage() {
 }
 
 // ===========================================================================
-// tab-row header badges: "作者：indextank" + version + GitHub icon
+// tab-row header badge: GitHub icon.  The author is shown in the window
+// footer (bottom-left) and the version in the window title.
 // ===========================================================================
 static const wchar_t* kHeaderBadgesClass = L"EbcHeaderBadges";
-static const std::wstring kVersionLabel = std::wstring(L"v") + EBC_VERSION_STRING;
+static const wchar_t* const kAuthorLabel = L"作者：indextank";
+const int kFooterHeight = 24;   // window footer strip below the tab control
+static const std::wstring kWindowTitle =
+    std::wstring(L"electron-builder-checked - Electron 便携升级助手 v") + EBC_VERSION_STRING;
 
 static RECT GithubIconRect(HWND hwnd) {
     RECT rc{};
@@ -702,18 +707,9 @@ static void OpenProjectPage(HWND owner) {
 static void PaintHeaderBadges(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC hdc = BeginPaint(hwnd, &ps);
-    RECT rc{};
-    GetClientRect(hwnd, &rc);
 
-    SetBkMode(hdc, TRANSPARENT);
     HFONT oldFont = (HFONT)SelectObject(hdc, g_font ? g_font : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
-
-    const std::wstring author = L"作者：indextank";
     RECT iconRect = GithubIconRect(hwnd);
-    SIZE authorSize{};
-    SIZE versionSize{};
-    GetTextExtentPoint32W(hdc, author.c_str(), (int)author.size(), &authorSize);
-    GetTextExtentPoint32W(hdc, kVersionLabel.c_str(), (int)kVersionLabel.size(), &versionSize);
 
     if (g_githubHover || GetFocus() == hwnd) {
         HBRUSH hover = CreateSolidBrush(RGB(232, 245, 236));
@@ -739,19 +735,6 @@ static void PaintHeaderBadges(HWND hwnd) {
         SetTextColor(hdc, RGB(255, 255, 255));
         DrawTextW(hdc, L"G", -1, &fallback, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
-
-    SetTextColor(hdc, RGB(110, 110, 110));
-    RECT versionRect{};
-    versionRect.right = iconRect.left - 8;
-    versionRect.bottom = rc.bottom;
-    DrawTextW(hdc, kVersionLabel.c_str(), -1, &versionRect,
-              DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-    SetTextColor(hdc, RGB(85, 85, 85));
-    RECT authorRect{};
-    authorRect.right = iconRect.left - 8 - versionSize.cx - 14;
-    authorRect.bottom = rc.bottom;
-    DrawTextW(hdc, author.c_str(), -1, &authorRect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     if (GetFocus() == hwnd) DrawFocusRect(hdc, &iconRect);
 
@@ -859,8 +842,10 @@ static void LayoutMainWindow() {
     if (!g_hwnd || !g_tab) return;
     RECT cr{};
     GetClientRect(g_hwnd, &cr);
+    // The tab control stops above the footer strip so the author label has its
+    // own place at the bottom-left of the window on both tabs.
     int tabW = cr.right - 16;
-    int tabH = cr.bottom - 16;
+    int tabH = cr.bottom - 16 - kFooterHeight;
     if (tabW < 200) tabW = 200;
     if (tabH < 200) tabH = 200;
     MoveWindow(g_tab, 8, 8, tabW, tabH, TRUE);
@@ -872,11 +857,13 @@ static void LayoutMainWindow() {
         int badgeH = 24;
         int by = (headerBottom - badgeH) / 2;
         if (by < 2) by = 2;
-        int badgeW = 300;
+        int badgeW = 28;                          // the GitHub icon and its hover frame only
         if (badgeW > tr.right - 40) badgeW = tr.right - 40;
-        if (badgeW < 120) badgeW = 120;
+        if (badgeW < 28) badgeW = 28;
         MoveWindow(g_headerBadges, tr.right - badgeW - 8, by, badgeW, badgeH, TRUE);
     }
+    if (g_authorLabel)
+        MoveWindow(g_authorLabel, 12, cr.bottom - kFooterHeight, 300, kFooterHeight - 2, TRUE);
     RECT pr = TabDisplayRect();
     int pw = pr.right - pr.left;
     int ph = pr.bottom - pr.top;
@@ -986,6 +973,8 @@ static void OnCreate(HWND hwnd) {
     g_softwarePanel = CreateSoftwarePanel(g_inst, g_pageSoftware, 0, 0, pw, ph, g_guiConfigPath);
     ShowWindow(g_pageSoftware, SW_HIDE);
     CreateHeaderBadges();
+    g_authorLabel = CreateText(hwnd, kAuthorLabel, 12, 0, 300, kFooterHeight - 2, SS_LEFT,
+                               IDC_FOOTER_AUTHOR);
     LayoutMainWindow();
 }
 
@@ -1033,6 +1022,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
         if (wp != SIZE_MINIMIZED) LayoutMainWindow();
         return 0;
+    case WM_CTLCOLORSTATIC:
+        // The footer author label keeps the muted grey it had on the tab row.
+        // Other static controls (pages forward theirs here) keep default colours.
+        if ((HWND)lp == g_authorLabel && g_authorLabel) {
+            HDC hdc = (HDC)wp;
+            SetTextColor(hdc, RGB(85, 85, 85));
+            SetBkMode(hdc, TRANSPARENT);
+            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+        }
+        break;
     case WM_EXITSIZEMOVE: {
         // Finish a resize/drag with a synchronous full repaint of the visible page
         // so the software list never stays blank until a tab switch.
@@ -1134,7 +1133,7 @@ static int RunGui(bool openSoftwareWindow) {
 
     RECT rc = { 0, 0, 1000, 700 };
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"electron-builder-checked - Electron 便携升级助手",
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, kWindowTitle.c_str(),
                              WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                              rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, g_inst,
                              nullptr);

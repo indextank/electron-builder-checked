@@ -29,7 +29,8 @@
 #define IDC_MAIN_TAB         1019  // main window tab control
 #define IDC_PAGE_EXISTING    1020  // tab page: original installer/unpack/apply UI
 #define IDC_PAGE_SOFTWARE    1021  // tab page: software detection/upgrade panel
-#define IDC_HEADER_BADGES    1022  // tab-row right badges: author, version, GitHub icon
+#define IDC_HEADER_BADGES    1022  // tab-row right badge: GitHub icon
+#define IDC_FOOTER_AUTHOR    1023  // window footer (bottom-left): "作者：indextank"
 
 // --- software detection / upgrade window --------------------------------
 #define IDC_SW_LIST          2001
@@ -46,6 +47,7 @@
 #define IDC_SW_PATHS_EDIT    2012
 #define IDC_SW_PATHS_LABEL   2013
 #define IDC_SW_PANEL         2014
+#define IDC_SW_AUTOBACKUP    2015  // software toolbar: auto-backup the old version before overwriting
 
 #define WM_APP_LOG       (WM_APP + 1)
 #define WM_APP_PROGRESS  (WM_APP + 2)
