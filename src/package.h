@@ -25,10 +25,13 @@ bool InspectInput(const std::wstring& input, SevenZipEngine* z7, PackageInfo& in
 
 // 解压应用负载；engineChoice: 0 = 7z.dll 进程内, 1 = 7za.exe 外部。
 // 外部引擎失败时会自动回退到 7z.dll。
+// installDirHint：已知的已安装目录（升级时为便携目录）。Inno Setup 安装包里
+// 文件名是 {code:...} 脚本常量的条目，会用该目录中同名种类的现有文件还原真实文件名。
 bool ExtractPackage(const std::wstring& input, const std::wstring& outDir, int engineChoice,
                     SevenZipEngine* z7, Cli7zaEngine* zcli,
                     const std::function<void(const std::wstring&)>& log,
-                    const std::function<void(int)>& progress, std::wstring& error);
+                    const std::function<void(int)>& progress, std::wstring& error,
+                    const std::wstring& installDirHint = std::wstring());
 
 // 从解压目录读取 Electron / 应用版本信息。
 bool InspectExtracted(const std::wstring& dir, PackageInfo& info);

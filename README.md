@@ -19,18 +19,22 @@
 
 ![软件检测与升级界面](tests/screenshots/02-tab-software.png)
 
+### 自定义检测路径（含“包含子目录”选项）
+
+![自定义检测路径对话框](tests/screenshots/11-dialog-subdir-option.png)
+
 ## 功能
 
 1. **检测**
    - 输入官方安装包（electron-builder NSIS 安装包、Inno Setup 安装包、普通 7z 包；CLI 模式还支持 zip），或已安装的 Electron 应用 exe/目录。
-   - Inno Setup：读取加载器偏移表、数据版本及 `[Files]` 清单，显示应用名称/版本；已实现 4.0.0–6.4.1 数据版本解析，其中 Cursor 的 6.4.0.1 已完整实测。
+   - Inno Setup：读取加载器偏移表、数据版本及 `[Files]` 清单，显示应用名称/版本；已实现 4.0.0–6.4.1 与 6.7.0 数据版本解析，其中 Cursor 的 6.4.0.1、CodeBuddy CN 5.0.0 的 6.7.0 均已完整实测。
    - 通过 `resources\app.asar`、`resources\app\package.json`、`LICENSE.electron.txt`、`version` 文件等特征判断是否为 Electron 应用。
    - 读取应用名称/版本（解析 `resources\app.asar` 头部 package.json）与 Electron 运行时版本（`version` 文件）。
 
 2. **解包**
    - 进程内引擎：通过 7z.dll 的 `CreateObject`/`IInArchive` COM 接口直接解包；对 electron-builder NSIS 安装包会先识别内嵌 `app-64.7z`，必要时提取后再解压。
    - Inno Setup 引擎：解析实体数据块，调用内嵌 7z.dll 的 LZMA/LZMA2/Deflate/BZip2 原始解码器，按 `[Files]` 目标路径写出；还原可执行文件的 CALL/JMP 指令变换，并用安装包内的 Adler32/CRC32/MD5/SHA-1/SHA-256 逐文件校验。
-   - Inno 的 `{app}\...` 与 `{code:...}\...` 目标会映射到解包根目录；安装到应用目录之外的条目、临时条目和卸载程序数据不会混入便携目录。
+   - Inno 的 `{app}\...` 与 `{code:...}\...` 目标会映射到解包根目录；安装到应用目录之外的条目、临时条目和卸载程序数据不会混入便携目录。6.5+ 的加载器表（64 位偏移、13 字节块头）与 6.7.0 记录布局单独实现；文件名本身是 `{code:...}` 脚本常量的条目（如 CodeBuddy CN 的主程序、`bin\buddycn*.cmd`）在升级时用目标目录中同类（exe/dll/xml/cmd/sh）的现有文件还原真实文件名，找不到唯一对应文件时保留常量名并在日志中说明。
    - 外部引擎：把内嵌的 `7za.exe` 释放到会话临时目录，调用 `7za.exe x` 解包；失败时自动回退到 7z.dll 引擎。选择 7za.exe 处理 Inno Setup 时会明确提示并直接使用内置 Inno 引擎。
    - 输出到指定目录（GUI 会自动给出 `<安装包名>-unpacked`）。
 
@@ -44,18 +48,24 @@
    - 默认覆盖前备份现有应用文件到 `<目标目录>\portable-shim-backup\update-<时间戳>\`（可取消勾选）。备份最多保留最近 3 份，创建新备份前会自动清理更早的备份（对“安装包升级”与“软件检测与升级”两条升级路径一致生效）。
    - **保留**：`data\`、`version.dll`、`portable.ini`、`portable-shim-backup\`。
    - 不删除新版本中不存在的旧文件（避免误删用户数据）。
+   - **版本化布局**（`versions\<版本>\` + `.versioned-layout-complete.json`，如 WorkBuddy 5.12.3+）：整体复制完成后会自动补写 `activation.record`（`WB-ACTIVATION-1` / revision 递增 / `healthy` / 新版本 / 被替换的旧版本 / `0`），与官方安装器写入的内容一致；否则其启动器会以 “The application cannot start safely. Please repair or reinstall it.” 拒绝启动（这是文件级复制升级唯一缺失的步骤）。
 
 4. **宿主机已安装软件检测与升级（主窗口“软件检测与升级”标签页）**
-   - 内置软件目录（Qoder CN IDE、Cursor、CodeBuddy CN、OpenCode Desktop、Hermes Desktop、Trae、EdgeEver、WorkBuddy、Zed、ZCode、Kimi Code、DeepSeek Harness）**全部编译在 exe 内**，不生成、不读取默认配置文件。
-   - 默认检测 `%LOCALAPPDATA%\Programs`、`%USERPROFILE%\AppData\Local\Programs`、`C:\Users\<用户名>\AppData\Local\Programs`、`C:\Program Files (x86)`、`C:\Program Files`、`D:\Common\CodeTools`；扫描根目录一层还能发现未列入内置目录的 Electron 软件。
+   - 内置软件目录（Qoder CN IDE、Cursor、CodeBuddy CN、OpenCode Desktop、Hermes Desktop、Trae、EdgeEver、WorkBuddy、Zed、ZCode、Kimi Code、DeepSeek Harness、Netcatty、Another Redis Desktop Manager、Clash Party、Xiaomi MiMo、ImFile、Koodo Reader、MoonBeam）**全部编译在 exe 内**，不生成、不读取默认配置文件。
+   - 其中 Netcatty 与 Another Redis Desktop Manager 的安装向导支持“为所有用户安装”，因此检测路径除默认的 `%LOCALAPPDATA%\Programs\<产品名>`、`%USERPROFILE%\AppData\Local\Programs\<产品名>`、`C:\Users\<用户名>\AppData\Local\Programs\<产品名>` 与便携目录 `D:\Common\CodeTools\<产品名>` 外，还包含 `C:\Program Files\<产品名>` 与 `C:\Program Files (x86)\<产品名>`；同时存在多份安装时名称后标注“（默认安装）/（全用户安装）/（便携目录）”。
+   - 默认检测 `%LOCALAPPDATA%\Programs`、`%USERPROFILE%\AppData\Local\Programs`、`C:\Users\<用户名>\AppData\Local\Programs`、`C:\Program Files (x86)`、`C:\Program Files`、`D:\Common\CodeTools`、`D:\Common\DevTools`、`D:\Common`。扫描根目录时还会发现未列入内置目录的 Electron 软件：**如果该目录里的可执行文件名与内置目录中的某个软件一致，就直接沿用该条目的 id、显示名与升级源**（名称后标注“（扫描发现）”），因此装在任意目录下的已知软件同样能显示最新版本并升级；只有完全未知的软件才显示为“未配置升级源”。“自定义检测路径”对话框里的**“包含子目录（递归扫描）”**复选框决定自定义路径是否向下递归（最多 6 层、最多扫描 40000 个目录），默认只扫描一级。
+   - **不完整安装过滤**：只剩 exe + `app.asar`、缺少 Chromium 运行时（`resources.pak` / `chrome_*_percent.pak` / `locales`）的目录（典型是软件运行中“搬家”后留下的残留）会被跳过并在日志说明原因，不再作为一条“未配置升级源”的重复行出现。
    - 列表列：软件名称 / 当前版本 / 最新版本 / 升级状态 / 操作（“升级”“忽略”）；“升级状态”列取值为 **可升级 / 已是最新 / 未配置升级源 / 检测失败 / 已忽略**，升级过程中显示校验中、下载中 N%、解包中、备份中、应用中、升级完成、失败。“当前版本”和“最新版本”展示相同时一律显示“已是最新”，不会再出现“空闲”等歧义状态（与按钮判断共用同一逻辑）。覆盖加载中、空结果、部分失败、整体失败四种界面状态，失败行显示“重试检测”。默认窗口大小下列表不出现横向滚动条，拖动窗口大小后列宽与布局自动适配。
-   - 当前版本优先取**软件产品版本**而不是内置 VS Code 基线版本：依次读取 `resources\app\product.json` 的 `appVersion`/`productVersion`（如 Trae 3.6.13）、exe 版本资源中的 `ProductVersion`（如 CodeBuddy CN 4.12.4、Kimi Code 1.5.1.0、ZCode 4.0.0.10870）或带预发布后缀的 `FileVersion`（如 DeepSeek Harness 0.2.2-rc.5）；Hermes Desktop 这类无 exe 版本资源、`package.json` 未随包放出的应用，读取 `resources\install-stamp.json`（发布版取 `displayVersion`/`baseVersion`/`tag`；本地构建则用其中 commit 在安装目录上方查找同一 commit 的源码仓库 stamp，如 Hermes 本机 `v0.23.5`）；只有都缺失时才回退到 `package.json`/`app.asar`（该处通常是 VS Code 基线版本，会出现 1.107.1 这类错误值）。最新版本来自官方更新接口/重定向/GitHub releases/latest，取不到时显示“未知”且不阻塞当前版本展示。
-   - 只有点击软件名称文字时才打开所在文件夹（点击名称列空白区域或其他列不会触发）；路径不存在或无法打开时提示，不改变列表状态。“自定义检测路径”对话框始终居中显示在当前主窗口上，且**仅本次运行有效**（不写文件）。
+   - 当前版本优先取**软件产品版本**而不是内置 VS Code 基线版本：依次读取 `resources\app\product.json` 的 `appVersion`/`productVersion`（如 Trae 3.6.13）、exe 版本资源中的 `ProductVersion`（如 CodeBuddy CN 4.12.4、Kimi Code 1.5.1.0、ZCode 4.0.0.10870）或带预发布后缀的 `FileVersion`（如 DeepSeek Harness 0.2.2-rc.5）；Hermes Desktop 这类无 exe 版本资源、`package.json` 未随包放出的应用，读取 `resources\install-stamp.json`（发布版取 `displayVersion`/`baseVersion`/`tag`；本地构建则用其中 commit 在安装目录上方查找同一 commit 的源码仓库 stamp，如 Hermes 本机 `v0.23.5`）；只有都缺失时才回退到 `package.json`/`app.asar`（该处通常是 VS Code 基线版本，会出现 1.107.1 这类错误值）。若 exe 还是未改写的 Electron 二进制（`FileDescription=Electron` / `OriginalFilename=electron.exe`，如 MoonBeam 会报 Electron 35.7.5），则跳过 exe 版本资源，直接读 `resources\app.asar` 的 `package.json`（MoonBeam 1.0.7）。最新版本来自官方更新接口/重定向/GitHub releases/latest，取不到时显示“未知”且不阻塞当前版本展示。
+   - 只有点击软件名称文字时才打开所在文件夹（点击名称列空白区域或其他列不会触发）；路径不存在或无法打开时提示，不改变列表状态。“自定义检测路径”对话框始终居中显示在当前主窗口上，且**仅本次运行有效**（不写文件）；对话框中的“包含子目录（递归扫描）”复选框控制自定义路径是否向下遍历（状态同样只保留到程序退出）。
    - “忽略”状态只保存在内存：本次运行内被忽略的软件在“重新检测”后也不会重新出现（自动发现同样遵守）；勾选“显示已忽略项”可恢复。关闭程序后忽略状态清空（绝对零残留的直接结果）。
    - 升级流程：校验下载地址/便携目录/软件状态 → 下载到 `%TEMP%` 唯一临时文件（0~100% 进度条）→ 用现有引擎解包 → 覆盖便携目录 → 刷新当前版本 → 清理临时文件；失败停在可重试状态。
+   - **安装时软件仍在运行**：解包完成后若检测到目标目录里的程序还在运行，会弹提示并进入“等待关闭”状态，每隔 0.5 秒检查一次，用户关闭软件后**自动继续安装**（最多等待 10 分钟）；超时才失败，并提示关闭后点“重试”继续。命令行用 `--wait-for-close <秒>` 获得同样行为（默认 0 = 立即失败，保持旧行为）。
+   - **安装包保留与重试**：下载完成的安装包在**失败时默认保留**（`%TEMP%\electron-builder-checked-update-*`），行内状态变为“重试”，点击“重试”直接复用该安装包继续安装，**不会重新下载**；升级成功后自动删除安装包（`TEMP_CLEANED=1`）。下载地址变化或文件已不存在时才会重新下载，并顺手删除过期的旧安装包；超过 1 天未被复用的残留安装包会在程序启动清理时移除。命令行对应 `--installer <安装包路径>`，输出新增 `REUSED_DOWNLOAD` / `WAITING_FOR_CLOSE` / `INSTALLER_KEPT` / `DOWNLOAD_URL`。
+   - **由软件自带更新器升级**（`mechanism=official-updater`，Hermes Desktop 默认使用）：不下载、不解包，而是就地运行软件自己的更新器（Hermes 为 `<安装目录>\bin\hermes.exe update`）。工作目录固定为**现有安装目录**，并把 `updaterHomeEnv`（Hermes 为 `HERMES_HOME`）固定到该目录，保证升级过程不会改路径；`requireNonSystemDrive=1` 时**拒绝系统盘（C:）上的安装**，从源头避免“升级装到 C 盘”。升级前若软件仍在运行会等待其关闭（同上面的等待/超时逻辑），更新器输出会写入日志并在失败时附在错误里；成功的判定是更新器退出码 0，随后重新读取版本。命令行输出新增 `MECHANISM` / `UPDATER_EXE` / `UPDATER_EXIT`，列表每行新增 `ROWn_MECHANISM`。
    - **“自动备份老版本”复选框**（位于“显示已忽略项”之后，默认不勾选）：不勾选时升级直接覆盖便携目录、不做任何备份；勾选后覆盖前先把现有程序备份到 `<便携目录>\portable-shim-backup\update-<时间戳>\`，并**最多保留最近 3 份**——每次备份前自动清理更早的备份。备份保留策略同样适用于“安装包升级”页的“覆盖前备份”；命令行 `software upgrade` 默认仍创建备份（可用 `--no-backup` 关闭）。
-   - 升级任务按软件隔离：一次只锁定当前行的按钮；其他软件行仍可正常点击“升级/忽略”，不同软件可以并行升级（每个升级线程各自加载独立的 7z 引擎实例）。同一软件重复点击仍会被拒绝，避免同一目录被并发覆盖。升级过程状态（内部枚举）：空闲/校验中/下载中/解包中/备份中/应用中/成功/失败；按钮展示：升级（浅绿色背景）、进度百分比+进度条、安装中、重试、升级完成，重启后回到初始“升级”。升级成功后自动重新读取并刷新该行的“当前版本”。
-   - 升级源覆盖：Qoder CN IDE 使用官方更新接口（`lingma-api.tongyi.aliyun.com` 的 `qodercn/update`，取 `productVersion` 与安装包地址）、Trae 使用官方更新接口（`icube-normal.trae.ai` 的 `check_update`，取 `appVersion` 与分区安装包 URL）、DeepSeek Harness 使用官方更新源 `nightly.yml`（`version` 字段，下载仍为 `dsh-latest`）、Hermes Desktop 用 GitHub `NousResearch/hermes-agent` 的 `releases/latest` 取版本（下载为官方 `Hermes-Setup.exe`）、EdgeEver 使用 GitHub `tianma-if/edgeever` 的 `releases/latest`、WorkBuddy 使用 `workbuddy.cn/v2/update?platform=workbuddy-win32-x64-user` 的 JSON 接口（`version`/`url`）。
+   - 升级任务按软件隔离：一次只锁定当前行的按钮；其他软件行仍可正常点击“升级/忽略”，不同软件可以并行升级（每个升级线程各自加载独立的 7z 引擎实例）。同一软件重复点击仍会被拒绝，避免同一目录被并发覆盖。升级过程状态（内部枚举）：空闲/校验中/下载中/解包中/等待关闭/备份中/应用中/成功/失败；按钮展示：升级（浅绿色背景）、进度百分比+进度条、安装中、等待关闭、重试、升级完成，重启后回到初始“升级”。升级成功后自动重新读取并刷新该行的“当前版本”。
+   - 升级源覆盖：Qoder CN IDE 使用官方更新接口（`lingma-api.tongyi.aliyun.com` 的 `qodercn/update`，取 `productVersion` 与安装包地址）、Trae 使用官方更新接口（`icube-normal.trae.ai` 的 `check_update`，取 `appVersion` 与分区安装包 URL）、DeepSeek Harness 使用官方更新源 `nightly.yml`（`version` 字段，下载仍为 `dsh-latest`）、Hermes Desktop 用 GitHub `NousResearch/hermes-agent` 的 `releases/latest` 取版本，升级交给软件自带的 `bin\hermes.exe update`（`mechanism=official-updater`，见下）、EdgeEver 使用 GitHub `tianma-if/edgeever` 的 `releases/latest`、WorkBuddy 使用 `workbuddy.cn/v2/update?platform=workbuddy-win32-x64-user` 的 JSON 接口（`version`/`url`）、Netcatty 使用 GitHub `binaricat/Netcatty` 的 `releases/latest`（下载为官方 NSIS 安装包 `Netcatty-<版本>-win-x64.exe`）、Another Redis Desktop Manager 使用 GitHub `qishibo/AnotherRedisDesktopManager` 的 `releases/latest`（下载为官方 NSIS x64 安装包 `Another-Redis-Desktop-Manager-win-<版本>-x64.exe`；安装包文件名用 `-` 连接，安装目录与 EXE 仍是带空格的产品名 `Another Redis Desktop Manager`）、Clash Party 使用 GitHub `mihomo-party-org/clash-party` 的 `releases/latest`（下载为官方 NSIS 安装包 `clash-party-windows-<版本>-x64-setup.exe`）、Xiaomi MiMo 使用官方 `manifest.json`（嵌套字段 `platforms.win-x64.version` 取版本、`platforms.win-x64.url` 取当前安装包地址，清单缺失时回退到 `XiaomiMiMo-latest-x64-setup.exe`）、ImFile 使用 GitHub `imfile-io/imfile-desktop` 的 `releases/latest`（下载为官方 NSIS 安装包 `imFile-Setup-<版本>-x64.exe`）、Koodo Reader 使用 GitHub `koodo-reader/koodo-reader` 的 `releases/latest`（下载为官方 NSIS 安装包 `Koodo-Reader-<版本>-x64.exe`）、MoonBeam 使用 GitHub `yelle233/MoonBeam` 的 `releases/latest`（下载为官方 NSIS 安装包 `MoonBeam-<版本>-windows-x64.exe`）。
    - “当前版本”“最新版本”列默认都只显示前三位（如 `4.0.0.10870` 显示为 `4.0.0`、`5.11.3.43806934` 显示为 `5.11.3`）；带预发布/构建后缀的版本（如 `0.2.2-rc.5`）保持完整。升级判断使用同一“展示版本”比较：当两列显示相同（如 WorkBuddy 的 `5.11.3.0` 与 `5.11.3.43806934` 都显示 `5.11.3`）时按钮显示“已是最新”且不可点击，避免显示相同却仍可升级的错位。
    - **零残留**：运行期间只在 `%TEMP%\electron-builder-checked-*` 使用本次会话的临时目录（引擎、下载、解包），正常退出时全部删除；不再向 `%LOCALAPPDATA%` 写配置、忽略状态、`7z.dll` 缓存或许可文本。程序不提供许可弹框，许可文本随 exe 内嵌资源与仓库 `res\License-*.txt` 分发。
 
@@ -113,7 +123,7 @@ $exe = "D:\electron-builder-checked\bin\electron-builder-checked.exe"
 & $exe --cli software upgrade trae --concurrency-check --second cursor
 ```
 
-`software list` 输出 `CONFIG_PATH`（空 = 内置配置）、`CONFIG_STATUS`、`ROWn_SOURCE`（`static|json-api|url-redirect|github-latest`）、`ROWn_STATUS`（与界面“升级状态”列同源：`upgrade|up-to-date|unavailable|detect-failed|ignored`）等字段；`ROWn_BUTTON` 取值为 `upgrade|progress|installing|retry|completed|up-to-date|unavailable|detect-failed|restore`。`software upgrade` 额外输出 `ERROR_CODE`（`download-url-missing`、`portable-dir-missing`、`download-failed`、`extract-failed`、`apply-failed`、`busy` 等）与 `STAGES=verifying,downloading,extracting,backing-up,applying,succeeded`。
+`software list` 输出 `CONFIG_PATH`（空 = 内置配置）、`CONFIG_STATUS`、`ROWn_SOURCE`（`static|json-api|url-redirect|github-latest|web-download`）、`ROWn_STATUS`（与界面“升级状态”列同源：`upgrade|up-to-date|unavailable|detect-failed|ignored`）等字段；`ROWn_BUTTON` 取值为 `upgrade|progress|installing|retry|completed|up-to-date|unavailable|detect-failed|restore`。`software upgrade` 额外输出 `ERROR_CODE`（`download-url-missing`、`portable-dir-missing`、`download-failed`、`extract-failed`、`apply-failed`、`busy` 等）与 `STAGES=verifying,downloading,extracting,backing-up,applying,succeeded`。
 
 ## 内置软件目录与可选只读配置
 
@@ -124,6 +134,7 @@ $exe = "D:\electron-builder-checked\bin\electron-builder-checked.exe"
 ; roots=...        替换默认检测根目录（分号分隔）
 ; customRoots=...  在默认根目录之外追加自定义检测路径
 customRoots=D:\MyTools
+recursive=1       ; 1=自定义检测路径向下遍历子目录（默认只扫描一级）
 discover=1        ; 0=不扫描根目录发现未配置软件
 catalog=1         ; 0=只使用本文件中定义的 [software.*]
 schemaVersion=2   ; 配置结构版本（旧版自动生成的配置会自动合并新版检测路径与升级源）
@@ -139,7 +150,7 @@ versionUrl=https://api2.cursor.sh/updates/download/golden/win32-x64-user/cursor/
 downloadUrl=https://api2.cursor.sh/updates/download/golden/win32-x64-user/cursor/latest
 ```
 
-- `versionSource=json-api` 时可用 `jsonVersionField`/`jsonUrlField` 指定 JSON/YAML 字段（如 CodeBuddy/WorkBuddy 的 `version`/`url`，DeepSeek Harness 的 `version`）。
+- `versionSource=json-api` 时可用 `jsonVersionField`/`jsonUrlField` 指定 JSON/YAML 字段（如 CodeBuddy/WorkBuddy 的 `version`/`url`，DeepSeek Harness 的 `version`）；字段名带 `.` 时按 JSON 对象层级查找（如 Xiaomi MiMo 的 `platforms.win-x64.version`/`platforms.win-x64.url`）。
 - `versionSource=github-latest` 时填 `versionUrl=.../releases/latest`、`tagPrefix`（如 `v`、`kimi-code-desktop@`）和 `assetTemplate`（可用 `{version}` 占位）；只取版本、下载地址固定时可填 `downloadUrl` 而不填 `assetTemplate`（Hermes 即如此）。
 - `versionSource=web-download` 时 `versionUrl` 指向一个内嵌下载链接的页面（如官网下载页），`assetTemplate` 是带 `{version}` 占位符的完整下载地址模板；程序从页面中提取所有匹配模板的链接，按版本号取最高的作为最新版本和下载地址（ZCode 即如此：其 GitHub releases 更新滞后于官方 CDN）。
 - `versionSource=static` 表示下载地址手工维护、最新版本显示“未知”，但仍可点击升级。
@@ -177,9 +188,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 - `bin\electron-builder-checked.exe`：单文件绿色便携 exe（约 3.9 MB），版本由 `package.json` 决定并由 `build.ps1` 写入版本资源、校验一致；本地与 GitHub Actions 产物相同，不生成安装程序。
 - 构建：MSVC x64，`/Brepro` 可复现构建；`build.ps1` 同时生成 `build\ebc_version.h` / `build\version.rc`。
-- 自动化测试：`tests\run-tests.ps1`（两个测试安装包均存在时为 21 项基础检查，含图标、NSIS 与 Inno/Cursor 检测；本机未放置测试安装包时为 14 项）；加 `-Full` 会额外用两种引擎完整解包 NSIS 安装包，并完整解包、校验 Inno 安装包（共 31 项）。
-- 软件检测/升级测试：`tests\run-software-tests.ps1`（本机实测 166 项，覆盖内置目录、版本/tag 一致性、标题栏版本号、左下角作者与右上角 GitHub 图标、缺失/非法/旧版配置回退与迁移、单软件失败隔离、状态流转、更新源临时故障自动重试、备份保留（最多 3 份）与“自动备份老版本”复选框默认态、下载失败不进入解包、升级成功刷新版本、临时文件清理、备份可恢复、并发隔离（同软件拦截、不同软件可并行）、便携零残留、双标签页与布局、版本展示规则等；加 `-Online` 共 193 项，额外验证各软件在线版本来源、全部 GitHub 源在同一轮检测中都给出最新版本、ZCode 从官网取最新版，以及请求是否遵循 Windows 系统代理）。
-- 界面截图：`tests\screenshots\`（安装包标签页、软件列表、加载中/空结果/部分失败、大窗口、旧配置迁移、标题栏版本号与左下角作者等）。
+- 自动化测试：`tests\run-tests.ps1`（两个测试安装包均存在时为 21 项基础检查，含图标、NSIS 与 Inno/Cursor 检测；本机未放置测试安装包时为 14 项）；加 `-Full` 会额外用两种引擎完整解包 NSIS 安装包，并完整解包、校验 Inno 安装包（共 31 项）。另可用 `-ModernInnoInstaller <6.7.0 安装包>`（如 CodeBuddy CN 5.0.0）追加 6 项 Inno 6.7 检测（单个该安装包时为 20 项），`-Full` 时再做一次完整解包与逐文件校验。
+- 软件检测/升级测试：`tests\run-software-tests.ps1`（本机实测 229 项，另有新增的“自带更新器”断言待构建后刷新计数，覆盖内置目录与显示名、Clash Party / Xiaomi MiMo / ImFile / Koodo Reader 的升级源、扫描发现时按可执行文件名关联内置条目、自定义路径的递归扫描开关（含 GUI 复选框勾选与状态保持）、版本/tag 一致性、标题栏版本号、左下角作者与右上角 GitHub 图标、缺失/非法/旧版配置回退与迁移、单软件失败隔离、状态流转、更新源临时故障自动重试、备份保留（最多 3 份）与“自动备份老版本”复选框默认态、下载失败不进入解包、安装时软件仍在运行时等待其关闭后自动继续安装、等待超时保留安装包、失败重试复用安装包（REUSED_DOWNLOAD）、升级成功自动删除安装包、升级成功刷新版本、临时文件清理、备份可恢复、并发隔离（同软件拦截、不同软件可并行）、便携零残留、双标签页与布局、版本展示规则等；加 `-Online` 共 275 项（同上，待刷新），额外验证各软件在线版本来源、全部 GitHub 源在同一轮检测中都给出最新版本、各 GitHub 源（含 Netcatty / Another Redis Desktop Manager / Clash Party / ImFile / Koodo Reader）的下载地址模板与实际安装包是否真的可下载、Xiaomi MiMo 从官方 manifest 取版本与安装包地址、ZCode 从官网取最新版，以及请求是否遵循 Windows 系统代理）。
+- 界面截图：`tests\screenshots\`（安装包标签页、软件列表、自定义检测路径对话框、加载中/空结果/部分失败、大窗口、旧配置迁移、标题栏版本号与左下角作者等）。
 - 可用 `-Installer <路径>`、`-InnoInstaller <路径>` 指定测试安装包；文件不存在时对应测试会跳过。
 - 便携性另已单独验证：把 `LOCALAPPDATA`/`TEMP` 指向全新空目录后启动 GUI（打开软件标签页）、关闭，目标目录无任何文件；CLI 运行后 `%TEMP%` 无 `electron-builder-checked-*` 残留；exe 目录不产生任何新文件。
 
@@ -197,12 +208,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ## 已知限制
 
 - 自动识别范围以 electron-builder NSIS、Inno Setup、普通 7z / zip（CLI 模式）为主；Squirrel.Windows、Forge 等其它打包器暂不保证。
-- Inno Setup 当前实现覆盖 4.0.0–6.4.1 的数据版本，已完整实测 6.4.0.1 / LZMA2（Cursor 3.32.4）；其余历史版本与分卷场景未逐一实测。6.4.3 及更新数据版本会明确报告“不支持的数据版本”，不会再报含糊的 7z/NSIS 错误。
+- Inno Setup 当前实现覆盖 4.0.0–6.4.1 与 6.7.0 的数据版本，已完整实测 6.4.0.1 / LZMA2（Cursor 3.29.15、3.32.4）与 6.7.0 / LZMA2（CodeBuddy CN 5.0.0，11732 个文件、1.04 GB，逐文件 SHA-256 校验通过）；6.5.x 与 6.6.x 及更早的历史版本、分卷场景未逐一实测，遇到时会明确报告“不支持的数据版本”。
 - 加密的 Inno Setup 文件暂不支持解密，检测时会给出明确原因。
 - 进程内引擎与外部引擎都需要可写的 `%TEMP%`（用于本次会话的引擎临时目录）；若系统策略禁止写入临时目录，解包/升级会失败并给出原因。
 - 外部 7za.exe 模式没有逐文件百分比进度（显示为等待态）；7z.dll 模式有进度百分比。
 - 单文件 exe 目前未做数字签名；分发时建议自行签名，并从官方来源获取安装包。
-- 覆盖升级不删除旧版本遗留文件；如需要干净安装，请先删除目标目录中的应用文件（保留 data 等）再覆盖。
+- 构建需要 MSVC 工具链：`build.ps1` 会依次查找 `EBC_VCVARS`、`vswhere`、`C:\Program Files\Microsoft Visual Studio`、`C:\Program Files (x86)\...` 与 `D:\Devtools\VS2022`；换机或重装系统后先运行 `D:\Devtools\install-vs2022-buildtools.ps1`（VS 2022 Build Tools + VC++ 工作负载，安装到 `D:\Devtools\VS2022`，带编译自检）。
+- 覆盖升级不删除旧版本遗留文件；如需要干净安装，请先删除目标目录中的应用文件（保留 data 等）再覆盖。版本化布局升级后，旧扁平布局（根目录的 `resources\app.asar`、`chrome_*.pak` 等）仍会留在原处，不影响启动，可手工清理。
+- **WorkBuddy 的自带更新器不受便携屏蔽机制控制**：它由应用内 `UpdateService` 轮询 `https://www.workbuddy.cn/v2/update?platform=workbuddy-win32-x64&version=<当前版本>`，下载官方 NSIS 安装包并校验 Authenticode/SHA-256 后静默安装，不使用 electron-updater（因此没有 `app-update.yml`，`portable.ini` 的 `[updates] disableOfficialUpdates` 没有可禁用的对象）；`WorkBuddy.exe` 以 `/DEPENDENTLOADFLAG:0x800` 链接，`version.dll` 也不会被它加载，屏蔽只能通过 `portable-launch.exe` 生效。装到最新版后该提示即消失；若要彻底禁止其自更新，只能改网络层（屏蔽上述三个官方域名）或接受它用官方安装器自更新。
 - 软件检测默认只扫描检测根目录的一层子目录；未列入内置目录且不在检测根目录内的软件，需要通过 `--config` 提供只读配置（`[software.<id>]`，`path1..path8`），程序不会生成配置文件。
 - `versionSource=static` 的软件最新版本显示“未知”，升级使用配置中的固定下载地址；`versionSource=url-redirect` 从下载重定向文件名解析版本，若上游改变了文件名格式会转为“未知”而不是误报。
 - 最新版本需要联网查询，请求遵循 Windows 的系统代理设置（静态代理、PAC 或自动检测），因此需要代理才能访问的更新源（如 GitHub）也能正常解析。查询失败时该行“最新版本”显示“未知”，具体原因见日志或选中该行后下方的详细信息；超时、连接中断、限流等临时故障会在同一轮检测中自动重试一次（整轮最多两次，离线时不会因此多等）。
@@ -226,6 +239,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ### 版本号单一来源
 
 - `package.json` 的 `version` 是唯一事实来源，严格 `x.y.z`（不允许 `v` 前缀、`1.2`、`1.2.3.4` 或字母）。
+- **每次改动都要按改动规模升版本**（PATCH=修复/重构/文档/测试，MINOR=新增功能或内置条目，MAJOR=破坏性变更），并同步 CHANGELOG、重建 exe；完整强制规则见仓库根目录 `AGENTS.md`。
 - `build.ps1` 读取该版本并生成 `build\ebc_version.h` 与 `build\version.rc`：exe 的 `ProductVersion`/`FileVersion`、窗口标题显示的 `vX.Y.Z` 全部来自它；构建结束会校验 exe 版本与 `package.json` 一致，不一致直接失败。
 - `npm run release:patch|minor|major`（`scripts/release.ts`）读取自上一个 tag 以来的提交：存在 `BREAKING CHANGE`/`type!:` 升 major，存在 `feat:` 至少升 minor，否则按请求递增；同步 `package.json`/`package-lock.json`、生成 CHANGELOG 条目、`git commit`、打 `vX.Y.Z` tag。版本解析/递增/判定/CHANGELOG 生成是纯函数，非法版本抛出明确错误。
 - 发布后：`git push origin main --follow-tags`。

@@ -51,6 +51,7 @@ std::wstring g_configMessage;
 ConfigLoadStatus g_configStatus = ConfigLoadStatus::Defaults;
 std::wstring g_configPath;                       // empty = built-in catalogue (no file)
 std::vector<std::wstring> g_sessionRoots;        // session-only custom detection roots
+int g_sessionRecursive = -1;                     // -1 = follow the configuration, else 0/1
 
 std::atomic<bool> g_detecting{ false };
 std::atomic<int> g_activeUpgrades{ 0 };
@@ -79,6 +80,7 @@ struct DetectThreadArg {
     bool showIgnored = false;
     std::vector<std::wstring> ignored;      // session-only ignore list
     std::vector<std::wstring> customRoots;  // session-only detection roots
+    int recursiveRoots = -1;                // -1 = keep the configuration's setting
     HWND win = nullptr;
 };
 
@@ -143,8 +145,10 @@ std::wstring RowStateText(const SoftwareRow& row) {
     case UpgradeState::Downloading:
         return L"下载中 " + std::to_wstring(row.progress) + L"%";
     case UpgradeState::Extracting: return L"解包中";
+    case UpgradeState::WaitingForClose: return L"等待关闭软件";
     case UpgradeState::BackingUp: return L"备份中";
     case UpgradeState::Applying: return L"应用中";
+    case UpgradeState::RunningUpdater: return L"运行官方更新器";
     case UpgradeState::Succeeded: return L"升级完成";
     case UpgradeState::Failed: return L"失败";
     case UpgradeState::Idle: break;
@@ -408,6 +412,15 @@ void DrawActionCell(HDC hdc, int index) {
         DrawButton(hdc, secondary, L"忽略", false);
         break;
     }
+    case UpgradeButton::Waiting: {
+        // Waiting for the user to close the running app: no progress bar, a plain
+        // label, and the status line / message box carry the explanation.
+        std::wstring text = L"等待关闭";
+        if (row.progress > 0) text += L" " + std::to_wstring(row.progress) + L"%";
+        DrawButton(hdc, primary, text.c_str(), false, RGB(255, 242, 204), RGB(191, 144, 0));
+        DrawButton(hdc, secondary, L"忽略", !busy);
+        break;
+    }
     case UpgradeButton::Upgrade:
         // Primary action: light green so "升级" stands out from the plate.
         DrawButton(hdc, primary, L"升级", !busy, RGB(198, 239, 206), RGB(112, 173, 71));
@@ -469,6 +482,7 @@ DWORD WINAPI DetectThreadProc(LPVOID param) {
     for (const auto& root : arg->customRoots) {
         if (!root.empty()) cfg.customRoots.push_back(root);
     }
+    if (arg->recursiveRoots >= 0) cfg.recursiveCustomRoots = arg->recursiveRoots != 0;
     snap->config = cfg;
     snap->configPath = cfg.configPath;
     snap->configStatus = cfg.status;
@@ -487,7 +501,14 @@ DWORD WINAPI UpgradeThreadProc(LPVOID param) {
     UpgradeThreadArg* arg = (UpgradeThreadArg*)param;
     HWND win = arg->win;
     std::wstring key = arg->req.row.key;
-    UpgradeStateFn onState = [win, &key](UpgradeState state, int progress) {
+    std::wstring name = arg->req.row.name;
+    bool askedClose = false;
+    UpgradeStateFn onState = [win, &key, &name, &askedClose](UpgradeState state, int progress) {
+        if (state == UpgradeState::WaitingForClose && !askedClose) {
+            // The worker keeps polling; the UI thread shows the prompt once.
+            askedClose = true;
+            PostMessageW(win, WM_SW_ASK_CLOSE, 0, (LPARAM)new std::wstring(name));
+        }
         UpgradeStateMsg* msg = new UpgradeStateMsg();
         msg->key = key;
         msg->state = state;
@@ -529,6 +550,7 @@ void StartDetection() {
     arg->showIgnored = ShowIgnoredChecked();
     arg->ignored = g_ignored;
     arg->customRoots = g_sessionRoots;
+    arg->recursiveRoots = g_sessionRecursive;
     arg->win = g_win;
     HANDLE th = CreateThread(nullptr, 0, DetectThreadProc, arg, 0, nullptr);
     if (th) {
@@ -622,6 +644,13 @@ void StartUpgrade(int index) {
 
     UpgradeRequest req;
     req.row = row;
+    // A previous failed attempt may have kept the installer: reuse it so "重试"
+    // continues the installation instead of downloading again.
+    req.cachedInstaller = row.pendingInstaller;
+    req.cachedInstallerUrl = row.pendingInstallerUrl;
+    // During installation, a running app is waited for (with a prompt) instead of
+    // failing immediately; 10 minutes is generous for a manual close.
+    req.waitForCloseSeconds = 600;
     // 备份由“自动备份老版本”复选框控制：默认直接覆盖，勾选后先备份原程序再覆盖。
     req.backup = g_chkAutoBackup &&
                  SendMessageW(g_chkAutoBackup, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -676,8 +705,10 @@ void StartUpgrade(int index) {
 struct PathsDialogState {
     HWND win = nullptr;
     HWND edit = nullptr;
+    HWND recursive = nullptr;
     bool done = false;
     bool accepted = false;
+    bool recursiveChecked = false;
     std::wstring text;
 };
 
@@ -696,6 +727,12 @@ LRESULT CALLBACK PathsDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE |
                                           ES_AUTOVSCROLL | ES_WANTRETURN,
                                       12, 34, 496, 200, hwnd, (HMENU)(INT_PTR)IDC_SW_PATHS_EDIT, g_inst, nullptr);
+        state->recursive = CreateWindowExW(0, L"BUTTON", L"包含子目录（递归扫描）",
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 12, 244, 260, 22,
+                                           hwnd, (HMENU)(INT_PTR)IDC_SW_PATHS_RECURSE, g_inst, nullptr);
+        if (state->recursive)
+            SendMessageW(state->recursive, BM_SETCHECK,
+                         state->recursiveChecked ? BST_CHECKED : BST_UNCHECKED, 0);
         HWND ok = CreateWindowExW(0, L"BUTTON", L"确定",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 350, 244, 74, 26,
                                   hwnd, (HMENU)(INT_PTR)IDOK, g_inst, nullptr);
@@ -704,6 +741,7 @@ LRESULT CALLBACK PathsDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_font) {
             SendMessageW(label, WM_SETFONT, (WPARAM)g_font, TRUE);
             SendMessageW(state->edit, WM_SETFONT, (WPARAM)g_font, TRUE);
+            if (state->recursive) SendMessageW(state->recursive, WM_SETFONT, (WPARAM)g_font, TRUE);
             SendMessageW(ok, WM_SETFONT, (WPARAM)g_font, TRUE);
             SendMessageW(cancel, WM_SETFONT, (WPARAM)g_font, TRUE);
         }
@@ -722,6 +760,9 @@ LRESULT CALLBACK PathsDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             GetWindowTextW(state->edit, &text[0], len + 1);
             text.resize((size_t)len);
             state->text = text;
+            if (state->recursive)
+                state->recursiveChecked =
+                    SendMessageW(state->recursive, BM_GETCHECK, 0, 0) == BST_CHECKED;
             state->accepted = true;
             state->done = true;
             DestroyWindow(hwnd);
@@ -796,6 +837,8 @@ void EditCustomPaths() {
     }
     PathsDialogState state;
     state.text = text;
+    state.recursiveChecked = (g_sessionRecursive >= 0) ? (g_sessionRecursive != 0)
+                                                       : g_config.recursiveCustomRoots;
     RECT rc = { 0, 0, 520, 282 };
     AdjustWindowRect(&rc, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE);
     int dlgW = rc.right - rc.left;
@@ -841,8 +884,10 @@ void EditCustomPaths() {
     std::vector<std::wstring> roots = SplitRootsText(state.text);
     // Session-only: the portable exe never writes settings to disk.
     g_sessionRoots = roots;
+    g_sessionRecursive = state.recursiveChecked ? 1 : 0;
     AppendLog(L"已更新本次运行的检测路径（" + std::to_wstring(roots.size()) +
-              L" 个，不写入文件），重新检测...");
+              (state.recursiveChecked ? L" 个，包含子目录" : L" 个，仅扫描一级目录") +
+              L"，不写入文件），重新检测...");
     StartDetection();
 }
 
@@ -1197,12 +1242,29 @@ LRESULT CALLBACK SoftwareWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (msgState->state == UpgradeState::Downloading) {
                     SetProgressMode(false, msgState->progress);
                     SetStatusOk(L"下载中 " + std::to_wstring(msgState->progress) + L"%：" + row.name);
+                } else if (msgState->state == UpgradeState::WaitingForClose) {
+                    SetProgressMode(false, 0);
+                    SetStatusOk(L"等待关闭软件：" + row.name + L"（关闭后将自动继续安装）");
                 } else if (IsActiveUpgradeState(msgState->state)) {
                     SetProgressMode(false, msgState->progress);
                     SetStatusOk(L"安装中（" + std::wstring(UpgradeStateText(msgState->state)) + L"）：" + row.name);
                 }
             }
             delete msgState;
+        }
+        return 0;
+    }
+    case WM_SW_ASK_CLOSE: {
+        // Non-blocking prompt: the upgrade worker keeps polling for the app to exit,
+        // so the user may close the application either before or after this dialog.
+        std::wstring* name = (std::wstring*)lp;
+        if (name) {
+            std::wstring text = *name +
+                                L" 正在运行，暂时无法覆盖程序文件。\n\n"
+                                L"请关闭该软件；关闭后会自动继续安装（最多等待 10 分钟）。\n"
+                                L"也可以先不管它，升级将在软件退出后自动完成。";
+            MessageBoxW(hwnd, text.c_str(), L"检测到软件正在运行", MB_OK | MB_ICONINFORMATION);
+            delete name;
         }
         return 0;
     }
@@ -1219,6 +1281,10 @@ LRESULT CALLBACK SoftwareWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (done->result.ok) {
                     row.progress = 100;
                     row.error.clear();
+                    // The installer was deleted after success; drop the retry cache.
+                    row.pendingInstaller.clear();
+                    row.pendingInstallerUrl.clear();
+                    row.lastTempFile.clear();
                     // Always refresh the row's current version from the installed files
                     // after a successful upgrade (fallback read when the worker report is empty).
                     std::wstring refreshed = done->result.currentAfter;
@@ -1230,6 +1296,15 @@ LRESULT CALLBACK SoftwareWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 } else {
                     row.error = done->result.error;
+                    row.lastTempFile = done->result.tempFile;
+                    // Keep the downloaded installer for the next "重试" (no re-download).
+                    if (done->result.installerKept) {
+                        row.pendingInstaller = done->result.tempFile;
+                        row.pendingInstallerUrl = done->result.downloadUrl;
+                    } else {
+                        row.pendingInstaller.clear();
+                        row.pendingInstallerUrl.clear();
+                    }
                 }
                 UpdateRowItem(index);
             }
@@ -1247,8 +1322,13 @@ LRESULT CALLBACK SoftwareWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     AppendLog(L"覆盖前备份: " + done->result.backupDir);
             } else {
                 std::wstring message = done->result.error.empty() ? L"升级失败" : done->result.error;
+                if (done->result.installerKept) {
+                    message += L"\n\n已保留下载的安装包，点击“重试”将直接继续安装（无需重新下载）。";
+                }
                 SetStatusError(L"升级失败：" + ShortError(message, 120) + L"（可点击“重试”）");
                 AppendLog(L"升级失败: " + message);
+                if (done->result.installerKept)
+                    AppendLog(L"安装包已保留: " + done->result.tempFile);
                 MessageBoxW(hwnd, message.c_str(), L"升级失败", MB_ICONWARNING);
             }
             delete done;
@@ -1303,6 +1383,7 @@ HWND CreateSoftwarePanel(HINSTANCE inst, HWND parent, int x, int y, int width, i
     g_configPath = configPath;  // empty = built-in catalogue, never written
     g_ignored.clear();
     g_sessionRoots.clear();
+    g_sessionRecursive = -1;
     g_detectStatus = DetectionStatus::Loading;
 
     HWND panel = CreateWindowExW(0, kSoftwarePanelClass, L"",

@@ -1,6 +1,6 @@
 {
   "name": "electron-builder-checked",
-  "version": "1.1.1",
+  "version": "1.5.0",
   "private": true,
   "description": "Single-file portable Electron upgrade helper for Windows",
   "author": "indextank",

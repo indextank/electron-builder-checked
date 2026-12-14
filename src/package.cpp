@@ -220,7 +220,8 @@ bool InspectInput(const std::wstring& input, SevenZipEngine* z7, PackageInfo& in
 bool ExtractPackage(const std::wstring& input, const std::wstring& outDir, int engineChoice,
                     SevenZipEngine* z7, Cli7zaEngine* zcli,
                     const std::function<void(const std::wstring&)>& log,
-                    const std::function<void(int)>& progress, std::wstring& error) {
+                    const std::function<void(int)>& progress, std::wstring& error,
+                    const std::wstring& installDirHint) {
     if (!FileExists(input)) { error = L"File not found: " + input; return false; }
     if (!MakeDirs(outDir)) { error = L"Cannot create output directory: " + outDir; return false; }
 
@@ -242,7 +243,7 @@ bool ExtractPackage(const std::wstring& input, const std::wstring& outDir, int e
             return false;
         }
         if (log) log(L"Using in-process Inno Setup engine...");
-        if (!inno.Extract(outDir, log, progress, error)) return false;
+        if (!inno.Extract(outDir, log, progress, error, installDirHint)) return false;
         if (progress) progress(100);
         return true;
     }
@@ -270,6 +271,153 @@ bool ExtractPackage(const std::wstring& input, const std::wstring& outDir, int e
 // portable-shim-backup keeps at most this many timestamped backups; older ones
 // are pruned before a new backup is created.
 static const size_t kPortableBackupKeep = 3;
+
+// ---------------------------------------------------------------------------
+// versioned layouts (WorkBuddy 5.12.3 and later)
+// ---------------------------------------------------------------------------
+//
+// Such an application keeps every release in `versions\<version>\`, guarded by
+// `.versioned-layout-complete.json` (an inventory of paths + SHA-256 digests),
+// and a small launcher in the install root decides which version to start.  The
+// launcher only starts a version that is *activated*, i.e. that has an entry in
+// `activation.record` (written by the official installer / updater):
+//
+//     WB-ACTIVATION-1
+//     <revision>
+//     healthy
+//     <version>
+//     <previous version, "-" when none>
+//     <failed attempt count>
+//
+// A plain file copy never creates that record, so after an upgrade the launcher
+// refuses to start with
+// "The application cannot start safely. Please repair or reinstall it."
+// Writing the same record (healthy, pointing at the new version) is what the
+// official installer does, and it is the only step a file-copy upgrade misses.
+
+static std::wstring ReadTextFileLimited(const std::wstring& path, size_t limit) {
+    HANDLE h = CreateFileW(FixLongPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::wstring();
+    LARGE_INTEGER size{};
+    GetFileSizeEx(h, &size);
+    std::string bytes;
+    if (size.QuadPart > 0 && (uint64_t)size.QuadPart <= limit) {
+        bytes.resize((size_t)size.QuadPart);
+        DWORD read = 0;
+        if (!ReadFile(h, &bytes[0], (DWORD)bytes.size(), &read, nullptr)) bytes.clear();
+        else bytes.resize(read);
+    }
+    CloseHandle(h);
+    return U82W(bytes);
+}
+
+// Reads the "version" string of a JSON document (the only field needed here).
+static std::wstring JsonVersionValue(const std::wstring& json) {
+    const std::wstring key = L"\"version\"";
+    size_t pos = json.find(key);
+    if (pos == std::wstring::npos) return std::wstring();
+    pos = json.find(L':', pos + key.size());
+    if (pos == std::wstring::npos) return std::wstring();
+    pos = json.find(L'"', pos);
+    if (pos == std::wstring::npos) return std::wstring();
+    size_t end = json.find(L'"', pos + 1);
+    if (end == std::wstring::npos) return std::wstring();
+    return json.substr(pos + 1, end - pos - 1);
+}
+
+struct ActivationRecord {
+    bool present = false;
+    uint32_t revision = 0;
+    std::wstring state;
+    std::wstring version;
+    std::wstring previous;
+};
+
+static ActivationRecord ReadActivationRecord(const std::wstring& path) {
+    ActivationRecord record;
+    std::wstring text = ReadTextFileLimited(path, 4096);
+    if (text.empty()) return record;
+    std::vector<std::wstring> lines;
+    std::wstring current;
+    for (wchar_t c : text) {
+        if (c == L'\n') { lines.push_back(current); current.clear(); }
+        else if (c != L'\r') current.push_back(c);
+    }
+    if (!current.empty()) lines.push_back(current);
+    if (lines.size() < 4 || lines[0] != L"WB-ACTIVATION-1") return record;
+    record.present = true;
+    record.revision = (uint32_t)_wtoi(lines[1].c_str());
+    record.state = lines[2];
+    record.version = lines[3];
+    if (lines.size() > 4) record.previous = lines[4];
+    return record;
+}
+
+// Finds the newest activated candidate under `<dir>\versions\*` (the versioned
+// layout).  Returns an empty string when the directory has no such layout.
+static std::wstring FindVersionedLayoutVersion(const std::wstring& dir) {
+    const std::wstring versionsDir = JoinPath(dir, L"versions");
+    if (!DirExists(versionsDir)) return std::wstring();
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(FixLongPath(JoinPath(versionsDir, L"*")).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return std::wstring();
+    std::wstring best;
+    FILETIME bestTime{};
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring marker =
+            JoinPath(JoinPath(versionsDir, fd.cFileName), L".versioned-layout-complete.json");
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (!GetFileAttributesExW(FixLongPath(marker).c_str(), GetFileExInfoStandard, &fa)) continue;
+        if (!best.empty() && CompareFileTime(&fa.ftLastWriteTime, &bestTime) <= 0) continue;
+        std::wstring version = JsonVersionValue(ReadTextFileLimited(marker, 4u << 20));
+        if (version.empty()) version = fd.cFileName;
+        best = version;
+        bestTime = fa.ftLastWriteTime;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return best;
+}
+
+// Records the versioned layout as activated after the files were copied.  This is
+// a no-op for the ordinary (flat, electron-builder) application layout.
+static void ActivateVersionedLayout(const std::wstring& targetDir, const LogFn& log) {
+    const std::wstring version = FindVersionedLayoutVersion(targetDir);
+    if (version.empty()) return;
+    const std::wstring recordPath = JoinPath(targetDir, L"activation.record");
+    ActivationRecord previous = ReadActivationRecord(recordPath);
+    if (previous.present && previous.version == version && previous.state == L"healthy") {
+        if (log) log(L"版本激活记录已指向当前版本: " + version);
+        return;
+    }
+    // The revision is a monotonically increasing counter; keep it moving when an
+    // earlier activation exists, otherwise start at 1 like a fresh install.
+    const uint32_t revision = previous.present ? previous.revision + 1 : 1;
+    std::wstring previousVersion = previous.present ? previous.version : L"-";
+    if (previousVersion.empty()) previousVersion = L"-";
+    std::wstring text = L"WB-ACTIVATION-1\n";
+    text += std::to_wstring(revision) + L"\n";
+    text += L"healthy\n";
+    text += version + L"\n";
+    text += previousVersion + L"\n";
+    text += L"0\n";
+    HANDLE h = CreateFileW(FixLongPath(recordPath).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (log) log(L"警告：无法写入版本激活记录 activation.record（应用可能拒绝启动）");
+        return;
+    }
+    const std::string utf8 = W2U8(text);
+    DWORD written = 0;
+    WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
+    CloseHandle(h);
+    if (log) {
+        log(std::wstring(L"已写入版本激活记录 activation.record（版本 ") + version +
+            L"，revision " + std::to_wstring(revision) + L"）");
+    }
+}
 
 bool ApplyExtracted(const std::wstring& extractedDir, const std::wstring& targetDir,
                     bool allowNoShim, bool backup,
@@ -355,6 +503,10 @@ bool ApplyExtracted(const std::wstring& extractedDir, const std::wstring& target
     if (log) log(L"Applying to: " + targetDir);
     if (!CopyDirectoryMerge(extractedDir, targetDir, preserve, totalBytes, copied, log, progress, error))
         return false;
+
+    // A versioned layout (WorkBuddy 5.12.3+) needs its activation record; without
+    // it the launcher reports "cannot start safely" after a file-copy upgrade.
+    ActivateVersionedLayout(targetDir, log);
 
     if (log) {
         log(L"Applied, copied " + FormatSize(copied) + L".");

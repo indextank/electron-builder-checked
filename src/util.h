@@ -43,6 +43,26 @@ void CleanupStalePortableTemp();
 // process helpers
 bool RunProcess(const std::wstring& exePath, const std::wstring& args, DWORD& exitCode,
                 std::wstring& error, bool hidden = true);
+
+// Result of a child process whose combined stdout/stderr was captured.
+struct CapturedProcess {
+    bool started = false;
+    bool timedOut = false;
+    bool cancelled = false;
+    DWORD exitCode = 1;
+    std::wstring error;      // start failure detail
+    std::wstring output;     // combined output, capped at 256 KB
+};
+
+// Runs `exePath args` in `workingDir` and captures its output.  When `envName` is
+// non-empty it is set to `envValue` for the child only (the parent environment is
+// restored), which is how the official updater is pinned to the existing install
+// directory.  `timeoutSeconds` <= 0 means 1800; `cancelled` is polled every 200 ms
+// and terminates the child when it returns true.
+CapturedProcess RunProcessCapture(const std::wstring& exePath, const std::wstring& args,
+                                  const std::wstring& workingDir,
+                                  const std::wstring& envName, const std::wstring& envValue,
+                                  int timeoutSeconds, const std::function<bool()>& cancelled);
 bool IsProcessRunningFromDirectory(const std::wstring& dir, std::vector<std::wstring>* names);
 
 // file copy merge with progress (bytes done / total)

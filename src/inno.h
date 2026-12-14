@@ -7,10 +7,10 @@
 
 class SevenZipEngine;
 
-// Inno Setup installer engine (data versions 4.0.0 - 6.4.x). It recognises
-// installers built with Inno Setup and extracts the files they would copy into
-// the application directory, so the result can be applied to a portable
-// directory. Decompression uses the raw codecs of the embedded 7z.dll.
+// Inno Setup installer engine (data versions 4.0.0 - 6.4.x and 6.7.x). It
+// recognises installers built with Inno Setup and extracts the files they would
+// copy into the application directory, so the result can be applied to a
+// portable directory. Decompression uses the raw codecs of the embedded 7z.dll.
 class InnoEngine {
 public:
     // A [Files] entry. `relPath` is the destination below the app root; it is
@@ -30,7 +30,7 @@ public:
     struct Location {
         uint32_t firstSlice = 0;
         uint32_t lastSlice = 0;
-        uint32_t chunkOffset = 0;     // chunk start inside the first slice
+        uint64_t chunkOffset = 0;     // chunk start inside the first slice
         uint64_t chunkSuboffset = 0;  // file start inside the decompressed chunk
         uint64_t originalSize = 0;
         uint64_t chunkCompressedSize = 0;
@@ -67,9 +67,11 @@ public:
     const std::vector<File>& Files() const { return _files; }
 
     // Writes the payload entries below `outDir` and verifies every file against
-    // the checksum stored in the installer.
+    // the checksum stored in the installer.  `installDirHint` (an existing
+    // installation of the same application) supplies the real names of files
+    // whose name is a {code:...} script constant.
     bool Extract(const std::wstring& outDir, const LogFn& log, const ProgressFn& progress,
-                 std::wstring& error);
+                 std::wstring& error, const std::wstring& installDirHint = std::wstring());
 
     InnoEngine();
     ~InnoEngine();

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 
 // ===========================================================================
@@ -73,6 +74,8 @@ struct Options {
     std::wstring id;
     std::wstring secondId;     // optional second software id for concurrency checks
     std::wstring configPath;   // optional read-only INI (never created)
+    std::wstring installer;    // resume from an already downloaded installer
+    int waitForCloseSeconds = 0;
     bool offline = false;
     bool noBackup = false;
     bool concurrencyCheck = false;
@@ -86,7 +89,11 @@ bool ParseOptions(int argc, wchar_t** argv, Options& opt) {
         else if (a == L"--no-backup") opt.noBackup = true;
         else if (a == L"--concurrency-check") opt.concurrencyCheck = true;
         else if (a == L"--second" && i + 1 < argc) opt.secondId = argv[++i];
-        else if (a.rfind(L"--", 0) == 0) {
+        else if (a == L"--installer" && i + 1 < argc) opt.installer = argv[++i];
+        else if (a == L"--wait-for-close" && i + 1 < argc) {
+            int seconds = _wtoi(argv[++i]);
+            opt.waitForCloseSeconds = seconds > 0 ? seconds : 0;
+        } else if (a.rfind(L"--", 0) == 0) {
             CliOut(L"ERROR=unknown option: %ls", a.c_str());
             return false;
         } else if (opt.id.empty()) {
@@ -127,6 +134,10 @@ void PrintSnapshot(const DetectionSnapshot& snap, bool showIgnored) {
         Out(p + L"_EXE", row.exePath);
         Out(p + L"_INSTALL_DIR", row.installDir);
         Out(p + L"_PORTABLE_DIR", row.portableDir);
+        UpgradeMechanism mechanism = UpgradeMechanism::FileCopy;
+        if (row.configIndex >= 0 && (size_t)row.configIndex < snap.config.software.size())
+            mechanism = snap.config.software[(size_t)row.configIndex].mechanism;
+        Out(p + L"_MECHANISM", UpgradeMechanismToken(mechanism));
         Out(p + L"_CURRENT", row.version.currentStatus == VersionStatus::Known
                                   ? FormatVersionDisplay(row.version.current)
                                   : row.version.current);
@@ -178,9 +189,12 @@ int RunSoftwareCliCommand(int argc, wchar_t** argv) {
         CliOut(L"software <list|upgrade> [options]");
         CliOut(L"  list [--config <ini>] [--offline]");
         CliOut(L"  upgrade <id> [--config <ini>] [--no-backup] [--concurrency-check] [--second <id>] [--offline]");
+        CliOut(L"           [--installer <exe>]      reuse an already downloaded installer (retry without download)");
+        CliOut(L"           [--wait-for-close <sec>] wait for the running app to exit, then continue installing");
         CliOut(L"");
         CliOut(L"The build is single-file portable: the built-in catalogue is compiled into the exe.");
         CliOut(L"--config reads an external INI file but never creates or modifies files.");
+        CliOut(L"A failed upgrade keeps the downloaded installer in %TEMP%; pass it back via --installer to resume.");
         return 2;
     }
 
@@ -244,7 +258,8 @@ int RunSoftwareCliCommand(int argc, wchar_t** argv) {
 
         // Resolve the download source before upgrading unless the config is static.
         row.downloadUrl = ExpandEnvVars(FindEntryDownloadUrl(*entry));
-        if (!opt.offline && entry->versionSource != VersionSourceKind::Static) {
+        if (entry->mechanism == UpgradeMechanism::FileCopy && !opt.offline &&
+            entry->versionSource != VersionSourceKind::Static) {
             VersionFeedResult feed;
             if (ResolveLatestVersion(*entry, feed, log) && !feed.downloadUrl.empty())
                 row.downloadUrl = feed.downloadUrl;
@@ -254,14 +269,20 @@ int RunSoftwareCliCommand(int argc, wchar_t** argv) {
         req.config = *entry;
         req.row = row;
         req.backup = !opt.noBackup;
+        req.cachedInstaller = opt.installer;
+        req.waitForCloseSeconds = opt.waitForCloseSeconds;
 
         SevenZipEngine z7;
-        std::wstring engineError;
-        std::wstring dllPath = EnsureEngineFile(IDR_7ZDLL, L"7z.dll", engineError);
-        if (dllPath.empty() || !z7.Load(dllPath, engineError)) {
-            CliOut(L"OK=0");
-            Out(L"ERROR", L"7z.dll 解包引擎加载失败: " + engineError);
-            return 3;
+        // The official-updater path downloads and unpacks nothing, so it must not
+        // depend on the 7z engine at all.
+        if (entry->mechanism == UpgradeMechanism::FileCopy) {
+            std::wstring engineError;
+            std::wstring dllPath = EnsureEngineFile(IDR_7ZDLL, L"7z.dll", engineError);
+            if (dllPath.empty() || !z7.Load(dllPath, engineError)) {
+                CliOut(L"OK=0");
+                Out(L"ERROR", L"7z.dll 解包引擎加载失败: " + engineError);
+                return 3;
+            }
         }
 
         UpgradeResult result;
@@ -356,6 +377,13 @@ int RunSoftwareCliCommand(int argc, wchar_t** argv) {
         Out(L"TEMP_EXISTS", FileExists(result.tempFile) ? 1 : 0);
         Out(L"EXTRACT_EXISTS", DirExists(result.extractDir) ? 1 : 0);
         Out(L"TEMP_CLEANED", result.tempCleaned ? 1 : 0);
+        Out(L"REUSED_DOWNLOAD", result.reusedDownload ? 1 : 0);
+        Out(L"WAITING_FOR_CLOSE", result.waitingForClose ? 1 : 0);
+        Out(L"INSTALLER_KEPT", result.installerKept ? 1 : 0);
+        Out(L"DOWNLOAD_URL", result.downloadUrl);
+        Out(L"MECHANISM", UpgradeMechanismToken(entry->mechanism));
+        Out(L"UPDATER_EXE", result.updaterExe);
+        Out(L"UPDATER_EXIT", result.updaterExitCode);
         Out(L"BACKUP_DIR", result.backupDir);
         Out(L"DOWNLOAD_STATUS", (int)result.downloadStatus);
         Out(L"DOWNLOADED_BYTES", (unsigned long long)result.downloadedBytes);

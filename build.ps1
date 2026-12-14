@@ -9,7 +9,10 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 
 # --- locate Visual Studio C++ toolchain (works locally and on GitHub runners) ---
+# D:\Devtools\VS2022 is where install-vs2022-buildtools.ps1 puts the Build Tools, so
+# keep tools off the system drive; EBC_VCVARS overrides everything.
 $candidates = @()
+if ($env:EBC_VCVARS) { $candidates += $env:EBC_VCVARS }
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (Test-Path $vswhere) {
     $installs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -17,14 +20,16 @@ if (Test-Path $vswhere) {
         if ($install) { $candidates += (Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat') }
     }
 }
-foreach ($base in @("${env:ProgramFiles}\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Microsoft Visual Studio")) {
+foreach ($base in @("${env:ProgramFiles}\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Microsoft Visual Studio", 'D:\Devtools\VS2022')) {
     if (-not (Test-Path $base)) { continue }
-    $candidates += Get-ChildItem -Path $base -Recurse -Depth 3 -Filter 'vcvars64.bat' -ErrorAction SilentlyContinue |
+    $candidates += Get-ChildItem -Path $base -Recurse -Depth 5 -Filter 'vcvars64.bat' -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -match '\\VC\\Auxiliary\\Build\\vcvars64\.bat$' } |
         Select-Object -ExpandProperty FullName
 }
 $vcvars = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $vcvars) { throw 'vcvars64.bat not found (Visual Studio C++ build tools required).' }
+if (-not $vcvars) {
+    throw 'vcvars64.bat not found. Install Visual Studio Build Tools (or run D:\Devtools\install-vs2022-buildtools.ps1), then retry.'
+}
 
 # --- version: package.json is the only source ---------------------------------
 $pkg = Get-Content (Join-Path $root 'package.json') -Raw | ConvertFrom-Json

@@ -45,6 +45,7 @@ function Invoke-Cli([string[]]$argList) {
                 if (-not $map.ContainsKey($key)) { $map[$key] = $line.Substring($i + 1) }
             }
         }
+
         $map['__raw'] = $text
         return @{ exit = $p.ExitCode; map = $map }
     } finally {
@@ -90,6 +91,9 @@ function New-FixtureApp([string]$dir, [string]$exeName, [string]$version, [switc
     } else {
         Set-Content -LiteralPath (Join-Path $dir 'resources\app\package.json') `
             -Value ('{"name":"fixture","version":"' + $version + '"}') -Encoding ASCII -NoNewline
+        # Real Electron installs always ship the Chromium runtime next to the exe;
+        # the partial-install guard relies on it, so fixtures look complete too.
+        Set-Content -LiteralPath (Join-Path $dir 'resources.pak') -Value 'FIXTURE-PAK' -Encoding ASCII -NoNewline
     }
 }
 
@@ -103,6 +107,17 @@ function Find-7z {
     $cached = Join-Path $env:LOCALAPPDATA 'electron-builder-checked\7za.exe'
     if (Test-Path $cached) { return $cached }
     return $null
+}
+
+# True when the release asset answers (HEAD, following GitHub's redirect to its CDN).
+function Test-RemoteFile([string]$url) {
+    if ([string]::IsNullOrEmpty($url)) { return $false }
+    try {
+        $resp = Invoke-WebRequest -Uri $url -Method Head -MaximumRedirection 5 -UseBasicParsing -TimeoutSec 60
+        return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 400)
+    } catch {
+        return $false
+    }
 }
 
 if (-not (Test-Path $exe)) { throw "missing $exe (run build.ps1 first)" }
@@ -247,6 +262,297 @@ try {
     Check ($null -ne $row -and $row['SOURCE'] -eq 'static') 'hand-written config keeps its explicit version source'
 
     # ------------------------------------------------------------------
+    Write-Host "`n== catalogue: GitHub upgrade sources (Netcatty / Another Redis Desktop Manager) =="
+    # ------------------------------------------------------------------
+    # Both entries only override their detection path, so the bundled upgrade
+    # source (GitHub releases/latest + asset template) is exercised even on a
+    # machine where neither app is installed.
+    $netcattyDir = Join-Path $work 'catalogue\Netcatty'
+    $ardmDir = Join-Path $work 'catalogue\Another Redis Desktop Manager'
+    New-FixtureApp $netcattyDir 'Netcatty.exe' '1.0.0'
+    New-FixtureApp $ardmDir 'Another Redis Desktop Manager.exe' '2.0.0'
+    $catalogueCfg = Join-Path $work 'catalogue.ini'
+    Write-TextFile $catalogueCfg (@(
+        '[software.netcatty]'
+        ('path1=' + (Join-Path $netcattyDir 'Netcatty.exe'))
+        ''
+        '[software.ardm]'
+        ('path1=' + (Join-Path $ardmDir 'Another Redis Desktop Manager.exe'))
+    ) -join "`r`n")
+
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $catalogueCfg, '--offline')
+    Check ($r.exit -eq 0) 'catalogue override list: exit code 0'
+    Check ($r.map['CONFIG_STATUS'] -eq 'loaded') 'catalogue override config loaded'
+
+    $row = Get-Row $r.map 'netcatty'
+    Check ($null -ne $row) 'Netcatty catalogue entry is detected'
+    if ($row) {
+        Check ($row['NAME'] -eq 'Netcatty') ('Netcatty display name: ' + $row['NAME'])
+        Check ($row['SOURCE'] -eq 'github-latest') ('Netcatty version source: ' + $row['SOURCE'])
+        Check ($row['BUTTON'] -ne 'unavailable') 'Netcatty has a configured upgrade source'
+        Check ($row['CURRENT'] -eq '1.0.0') ('Netcatty current version from the fixture: ' + $row['CURRENT'])
+    }
+
+    $row = Get-Row $r.map 'ardm'
+    Check ($null -ne $row) 'Another Redis Desktop Manager catalogue entry is detected'
+    if ($row) {
+        Check ($row['NAME'] -eq 'Another Redis Desktop Manager') `
+            ('Another Redis Desktop Manager display name: ' + $row['NAME'])
+        Check ($row['SOURCE'] -eq 'github-latest') ('Another Redis Desktop Manager version source: ' + $row['SOURCE'])
+        Check ($row['BUTTON'] -ne 'unavailable') 'Another Redis Desktop Manager has a configured upgrade source'
+        Check ($row['CURRENT'] -eq '2.0.0') ('Another Redis Desktop Manager current version from the fixture: ' + $row['CURRENT'])
+    }
+
+    if ($Online) {
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $catalogueCfg)
+        $row = Get-Row $r.map 'netcatty'
+        if ($row) {
+            Check ($row['LATEST_STATE'] -eq 'known') ('Netcatty latest from GitHub: ' + $row['LATEST'])
+            Check ($row['LATEST'] -match '^\d+\.\d+\.\d+') 'Netcatty latest looks like a version'
+            Check ($row['BUTTON'] -eq 'upgrade') `
+                ('Netcatty fixture is older than the latest release: ' + $row['CURRENT'] + ' -> ' + $row['LATEST'])
+            Check ($row['DOWNLOAD_URL'] -match '^https://github\.com/binaricat/Netcatty/releases/download/v(\d+\.\d+\.\d+)/Netcatty-\1-win-x64\.exe$') `
+                ('Netcatty download URL follows the GitHub asset template: ' + $row['DOWNLOAD_URL'])
+            Check (Test-RemoteFile $row['DOWNLOAD_URL']) 'Netcatty release asset is reachable'
+        }
+        $row = Get-Row $r.map 'ardm'
+        if ($row) {
+            Check ($row['LATEST_STATE'] -eq 'known') ('Another Redis Desktop Manager latest from GitHub: ' + $row['LATEST'])
+            Check ($row['BUTTON'] -eq 'up-to-date') `
+                ('newer installed build is not offered a downgrade: ' + $row['CURRENT'] + ' vs ' + $row['LATEST'])
+            Check ($row['DOWNLOAD_URL'] -match '^https://github\.com/qishibo/AnotherRedisDesktopManager/releases/download/v(\d+\.\d+\.\d+)/Another-Redis-Desktop-Manager-win-\1-x64\.exe$') `
+                ('Another Redis Desktop Manager download URL follows the GitHub asset template: ' + $row['DOWNLOAD_URL'])
+            Check (Test-RemoteFile $row['DOWNLOAD_URL']) 'Another Redis Desktop Manager release asset is reachable'
+        }
+    }
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== catalogue: Clash Party / Xiaomi MiMo / ImFile / Koodo Reader / MoonBeam =="
+    # ------------------------------------------------------------------
+    $clashDir = Join-Path $work 'catalogue\Clash Party'
+    $mimoDir = Join-Path $work 'catalogue\Xiaomi MiMo'
+    $imfileDir = Join-Path $work 'catalogue\imFile'
+    $koodoDir = Join-Path $work 'catalogue\Koodo Reader'
+    $moonbeamDir = Join-Path $work 'catalogue\MoonBeam'
+    New-FixtureApp $clashDir 'Clash Party.exe' '1.0.0'
+    New-FixtureApp $mimoDir 'Xiaomi MiMo.exe' '1.0.0'
+    New-FixtureApp $imfileDir 'imFile.exe' '1.0.0'
+    New-FixtureApp $koodoDir 'Koodo Reader.exe' '1.0.0'
+    New-FixtureApp $moonbeamDir 'MoonBeam.exe' '1.0.0'
+    $moreCfg = Join-Path $work 'more-catalogue.ini'
+    Write-TextFile $moreCfg (@(
+        '[software.clashparty]'
+        ('path1=' + (Join-Path $clashDir 'Clash Party.exe'))
+        ''
+        '[software.mimo]'
+        ('path1=' + (Join-Path $mimoDir 'Xiaomi MiMo.exe'))
+        ''
+        '[software.imfile]'
+        ('path1=' + (Join-Path $imfileDir 'imFile.exe'))
+        ''
+        '[software.koodo]'
+        ('path1=' + (Join-Path $koodoDir 'Koodo Reader.exe'))
+        ''
+        '[software.moonbeam]'
+        ('path1=' + (Join-Path $moonbeamDir 'MoonBeam.exe'))
+    ) -join "`r`n")
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $moreCfg, '--offline')
+    $expected = @{
+        clashparty = @('Clash Party', 'github-latest')
+        mimo = @('Xiaomi MiMo', 'json-api')
+        imfile = @('ImFile', 'github-latest')
+        koodo = @('Koodo Reader', 'github-latest')
+        moonbeam = @('MoonBeam', 'github-latest')
+    }
+    foreach ($id in $expected.Keys) {
+        $row = Get-Row $r.map $id
+        Check ($null -ne $row) ($id + ' catalogue entry is detected')
+        if ($row) {
+            Check ($row['NAME'] -eq $expected[$id][0]) ($id + ' display name: ' + $row['NAME'])
+            Check ($row['SOURCE'] -eq $expected[$id][1]) ($id + ' version source: ' + $row['SOURCE'])
+            Check ($row['BUTTON'] -ne 'unavailable') ($id + ' has a configured upgrade source')
+        }
+    }
+
+    if ($Online) {
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $moreCfg)
+        $row = Get-Row $r.map 'clashparty'
+        if ($row) {
+            Check ($row['LATEST_STATE'] -eq 'known') ('Clash Party latest from GitHub: ' + $row['LATEST'])
+            Check ($row['DOWNLOAD_URL'] -match '^https://github\.com/mihomo-party-org/clash-party/releases/download/v(\d+\.\d+\.\d+)/clash-party-windows-\1-x64-setup\.exe$') `
+                ('Clash Party download URL follows the GitHub asset template: ' + $row['DOWNLOAD_URL'])
+            Check (Test-RemoteFile $row['DOWNLOAD_URL']) 'Clash Party release asset is reachable'
+        }
+        $row = Get-Row $r.map 'mimo'
+        if ($row) {
+            Check ($row['LATEST_STATE'] -eq 'known') ('Xiaomi MiMo latest from the official manifest: ' + $row['LATEST'])
+            Check ($row['LATEST'] -match '^\d+\.\d+\.\d+') 'Xiaomi MiMo latest looks like a version'
+            Check ($row['DOWNLOAD_URL'] -match '^https://mimocode-cdn\.xiaomimimo\.com/mimocode/mimodesktop/XiaomiMiMo-\d+\.\d+\.\d+-x64-setup\.\d+\.exe$') `
+                ('Xiaomi MiMo download URL comes from the manifest win-x64 entry: ' + $row['DOWNLOAD_URL'])
+            Check (Test-RemoteFile $row['DOWNLOAD_URL']) 'Xiaomi MiMo setup asset is reachable'
+        }
+        $row = Get-Row $r.map 'imfile'
+        if ($row) {
+            Check ($row['LATEST_STATE'] -eq 'known') ('ImFile latest from GitHub: ' + $row['LATEST'])
+            Check ($row['DOWNLOAD_URL'] -match '^https://github\.com/imfile-io/imfile-desktop/releases/download/v(\d+\.\d+\.\d+)/imFile-Setup-\1-x64\.exe$') `
+                ('ImFile download URL follows the GitHub asset template: ' + $row['DOWNLOAD_URL'])
+            Check (Test-RemoteFile $row['DOWNLOAD_URL']) 'ImFile release asset is reachable'
+        }
+        $row = Get-Row $r.map 'koodo'
+        if ($row) {
+            Check ($row['LATEST_STATE'] -eq 'known') ('Koodo Reader latest from GitHub: ' + $row['LATEST'])
+            Check ($row['DOWNLOAD_URL'] -match '^https://github\.com/koodo-reader/koodo-reader/releases/download/v(\d+\.\d+\.\d+)/Koodo-Reader-\1-x64\.exe$') `
+                ('Koodo Reader download URL follows the GitHub asset template: ' + $row['DOWNLOAD_URL'])
+            Check (Test-RemoteFile $row['DOWNLOAD_URL']) 'Koodo Reader release asset is reachable'
+        }
+        $row = Get-Row $r.map 'moonbeam'
+        if ($row) {
+            Check ($row['LATEST_STATE'] -eq 'known') ('MoonBeam latest from GitHub: ' + $row['LATEST'])
+            Check ($row['DOWNLOAD_URL'] -match '^https://github\.com/yelle233/MoonBeam/releases/download/v(\d+\.\d+\.\d+)/MoonBeam-\1-windows-x64\.exe$') `
+                ('MoonBeam download URL follows the GitHub asset template: ' + $row['DOWNLOAD_URL'])
+            Check (Test-RemoteFile $row['DOWNLOAD_URL']) 'MoonBeam release asset is reachable'
+        }
+    }
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== version detection: app.asar package.json + partial leftover guard =="
+    # ------------------------------------------------------------------
+    # MoonBeam keeps Electron's untouched version resource (35.7.5) and stores the
+    # real product version in resources\app.asar -> package.json (1.0.7).
+    $asarAppDir = Join-Path $work 'asar\AsarApp'
+    New-FixtureApp $asarAppDir 'AsarApp.exe' '1.0.0'
+    Remove-Item -LiteralPath (Join-Path $asarAppDir 'resources\app') -Recurse -Force
+    $asarPkg = '{"name":"asartest","version":"9.9.9"}'
+    $asarPkgBytes = [Text.Encoding]::UTF8.GetBytes($asarPkg)
+    $asarHeaderJson = '{"files":{"package.json":{"size":' + $asarPkgBytes.Length + ',"offset":"0"}}}'
+    $asarHeaderBytes = [Text.Encoding]::UTF8.GetBytes($asarHeaderJson)
+    $asarStream = New-Object System.IO.MemoryStream
+    $asarWriter = New-Object System.IO.BinaryWriter($asarStream)
+    $asarWriter.Write([uint32]4)
+    $asarWriter.Write([uint32]($asarHeaderBytes.Length + 8))
+    $asarWriter.Write([uint32]4)
+    $asarWriter.Write([uint32]$asarHeaderBytes.Length)
+    $asarWriter.Write($asarHeaderBytes)
+    $asarPad = (4 - ($asarStream.Length % 4)) % 4
+    if ($asarPad -gt 0) { $asarWriter.Write((New-Object byte[] $asarPad)) }
+    $asarWriter.Write($asarPkgBytes)
+    $asarWriter.Flush()
+    [System.IO.File]::WriteAllBytes((Join-Path $asarAppDir 'resources\app.asar'), $asarStream.ToArray())
+    $asarWriter.Close()
+
+    # A folder that only kept the exe and app.asar (no Chromium runtime) is the
+    # leftover of moving/updating the app while it was running: it cannot start.
+    $partialRoot = Join-Path $work 'partial'
+    $partialDir = Join-Path $partialRoot 'PartialApp'
+    New-FixtureApp $partialDir 'PartialApp.exe' '1.0.0'
+    Remove-Item -LiteralPath (Join-Path $partialDir 'resources.pak') -Force
+    Set-Content -LiteralPath (Join-Path $partialDir 'resources\app.asar') -Value 'PARTIAL' -Encoding ASCII -NoNewline
+    $partialComplete = Join-Path $partialRoot 'CompleteApp'
+    New-FixtureApp $partialComplete 'CompleteApp.exe' '1.0.0'
+
+    $asarCfg = Join-Path $work 'asar.ini'
+    Write-TextFile $asarCfg (@(
+        '[detect]'
+        'catalog=0'
+        'discover=0'
+        'roots='
+        ''
+        '[software.asarapp]'
+        'name=AsarApp'
+        ('path1=' + (Join-Path $asarAppDir 'AsarApp.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        ''
+        '[software.partialapp]'
+        'name=PartialApp'
+        ('path1=' + (Join-Path $partialDir 'PartialApp.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+    ) -join "`r`n")
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $asarCfg, '--offline')
+    $row = Get-Row $r.map 'asarapp'
+    Check ($null -ne $row) 'asar app fixture is detected'
+    if ($row) {
+        Check ($row['CURRENT'] -eq '9.9.9') ('current version comes from app.asar package.json: ' + $row['CURRENT'])
+    }
+    Check ($null -eq (Get-Row $r.map 'partialapp')) 'partial Electron leftover (no Chromium runtime) is not listed'
+
+    $partialScanCfg = Join-Path $work 'partial-scan.ini'
+    Write-TextFile $partialScanCfg (@(
+        '[detect]'
+        'catalog=0'
+        ('roots=' + $partialRoot)
+        'discover=1'
+    ) -join "`r`n")
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $partialScanCfg, '--offline')
+    $scannedNames = @()
+    for ($i = 0; $i -lt (Count-Rows $r.map); $i++) { $scannedNames += $r.map['ROW' + $i + '_NAME'] }
+    $scannedJoined = $scannedNames -join ','
+    Check ($scannedJoined -notmatch 'PartialApp') 'discovery skips the partial leftover'
+    Check ($scannedJoined -match 'CompleteApp') ('discovery still lists the complete copy: ' + $scannedJoined)
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== discovery: scanned copies keep the catalogue upgrade source =="
+    # ------------------------------------------------------------------
+    $discoverRoot = Join-Path $work 'discover'
+    New-FixtureApp (Join-Path $discoverRoot 'Netcatty') 'Netcatty.exe' '1.0.0'
+    $nestedKoodo = Join-Path $discoverRoot 'Group\Inner\Koodo Reader'
+    New-FixtureApp $nestedKoodo 'Koodo Reader.exe' '1.0.0'
+    $shallowCfg = Join-Path $work 'discover-shallow.ini'
+    Write-TextFile $shallowCfg (@(
+        '[detect]'
+        ('customRoots=' + $discoverRoot)
+        'discover=1'
+        'catalog=1'
+    ) -join "`r`n")
+    $deepCfg = Join-Path $work 'discover-deep.ini'
+    Write-TextFile $deepCfg (@(
+        '[detect]'
+        ('customRoots=' + $discoverRoot)
+        'recursive=1'
+        'discover=1'
+        'catalog=1'
+    ) -join "`r`n")
+
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $shallowCfg, '--offline')
+    # The host may also have a real copy of the app; pick the scanned fixture row.
+    $fixtureRow = $null
+    for ($i = 0; $i -lt (Count-Rows $r.map); $i++) {
+        $rowExe = $r.map['ROW' + $i + '_EXE']
+        if ($rowExe -and $rowExe -match 'discover\\Netcatty') {
+            $fixtureRow = @{
+                ID = $r.map['ROW' + $i + '_ID']
+                NAME = $r.map['ROW' + $i + '_NAME']
+                EXE = $rowExe
+                CAN_UPGRADE = $r.map['ROW' + $i + '_CAN_UPGRADE']
+                SOURCE = $r.map['ROW' + $i + '_SOURCE']
+                BUTTON = $r.map['ROW' + $i + '_BUTTON']
+            }
+        }
+    }
+    Check ($null -ne $fixtureRow) 'a scanned copy of a catalogued app is detected'
+    if ($fixtureRow) {
+        Check ($fixtureRow['ID'] -eq 'netcatty') ('scanned copy keeps the catalogue id: ' + $fixtureRow['ID'])
+        Check ($fixtureRow['NAME'] -like 'Netcatty*') ('scanned copy keeps the catalogue name: ' + $fixtureRow['NAME'])
+        Check ($fixtureRow['CAN_UPGRADE'] -eq '1') 'scanned copy keeps the upgrade source'
+        Check ($fixtureRow['SOURCE'] -eq 'github-latest') ('scanned copy version source: ' + $fixtureRow['SOURCE'])
+        Check ($fixtureRow['BUTTON'] -ne 'unavailable') 'scanned copy is not reported as unavailable'
+    }
+    $nestedRows = @(0..((Count-Rows $r.map) - 1) | Where-Object {
+        $p = 'ROW' + $_ + '_EXE'
+        $r.map.ContainsKey($p) -and $r.map[$p] -match 'Group\\Inner'
+    })
+    Check ($nestedRows.Count -eq 0) 'sub-directories are not scanned by default'
+
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $deepCfg, '--offline')
+    $found = $null
+    for ($i = 0; $i -lt (Count-Rows $r.map); $i++) {
+        $rowExe = $r.map['ROW' + $i + '_EXE']
+        if ($rowExe -and $rowExe -match 'Group\\Inner') { $found = $r.map['ROW' + $i + '_ID'] }
+    }
+    Check ($found -eq 'koodo') ('recursive custom path finds the nested app and maps it: ' + $found)
+
+    # ------------------------------------------------------------------
     Write-Host "`n== fixtures =="
     # ------------------------------------------------------------------
     $apps = Join-Path $work 'apps'
@@ -259,7 +565,13 @@ try {
     $prodAppDir = Join-Path $apps 'ProdApp'
     $trimAppDir = Join-Path $apps 'TrimApp'
     $sameAppDir = Join-Path $apps 'SameApp'
+    $waitAppDir = Join-Path $apps 'WaitApp'
     New-FixtureApp $goodDir 'Good.exe' '1.0.0'
+    # An app directory that can host a real running process (used by the
+    # "wait for the application to close" tests).
+    New-FixtureApp $waitAppDir 'WaitApp.exe' '1.0.0'
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\cmd.exe') `
+              -Destination (Join-Path $waitAppDir 'waitrun.exe') -Force
     New-FixtureApp $brokenDir 'Broken.exe' '1.0.0' -NoElectronMarkers
     New-FixtureApp $derivedDir 'Derived Tool.exe' '0.5.0'
     New-FixtureApp $badDir 'Bad.exe' '1.0.0'
@@ -329,6 +641,13 @@ try {
         '[software.good]'
         'name=Good'
         ('path1=' + (Join-Path $goodDir 'Good.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        ('downloadUrl=' + $payloadUrl)
+        ''
+        '[software.waitapp]'
+        'name=WaitApp'
+        ('path1=' + (Join-Path $waitAppDir 'WaitApp.exe'))
         'requireElectron=1'
         'versionSource=static'
         ('downloadUrl=' + $payloadUrl)
@@ -429,7 +748,7 @@ try {
     Check ($r.map['CONFIG_MESSAGE'] -match 'no-such-root') 'missing custom detection path reported in CONFIG_MESSAGE'
     Check ($r.map['DETECT_STATUS'] -eq 'partial-failure') ('single failure does not break the list: ' + $r.map['DETECT_STATUS'])
     Check ($r.map['FAILED_COUNT'] -eq '2') ('failed count = 2 (Broken + NoPaths): ' + $r.map['FAILED_COUNT'])
-    Check ((Count-Rows $r.map) -eq 12) ('row count = 12: ' + $r.map['ROW_COUNT'])
+    Check ((Count-Rows $r.map) -eq 13) ('row count = 13: ' + $r.map['ROW_COUNT'])
 
     $row = Get-Row $r.map 'good'
     Check ($null -ne $row) 'good row present'
@@ -581,7 +900,7 @@ try {
     Check ($null -ne $row -and $row['CURRENT'] -eq '2.0.0') 'list refreshes the current version after upgrade'
 
     # ------------------------------------------------------------------
-    Write-Host "`n== apply failure: backup kept, temp cleaned, app not corrupted =="
+    Write-Host "`n== apply failure: installer kept for retry, backup kept, app not corrupted =="
     # ------------------------------------------------------------------
     $lockedPath = Join-Path $goodDir 'Good.exe'
     $lock = [System.IO.File]::Open($lockedPath, [System.IO.FileMode]::Open,
@@ -602,8 +921,177 @@ try {
         'backup still holds restorable files after the failure'
     Check ((Get-Content -LiteralPath (Join-Path $goodDir 'Good.exe') -Raw) -eq 'NEW-EXE') `
         'locked application file was not corrupted'
-    Check ($r.map['TEMP_EXISTS'] -eq '0' -and $r.map['EXTRACT_EXISTS'] -eq '0') `
-        'temporary files cleaned after apply failure'
+    Check ($r.map['TEMP_EXISTS'] -eq '1' -and $r.map['INSTALLER_KEPT'] -eq '1') `
+        'apply failure keeps the downloaded installer for retry'
+    Check ($r.map['EXTRACT_EXISTS'] -eq '0') 'apply failure still removes the extract directory'
+    $keptInstaller = $r.map['TEMP_FILE']
+    Check ((-not [string]::IsNullOrEmpty($keptInstaller)) -and (Test-Path -LiteralPath $keptInstaller) -and `
+           $keptInstaller -match 'electron-builder-checked-update-') `
+        ('kept installer is a session temp file: ' + $keptInstaller)
+    $keptSize = 0
+    if (-not [string]::IsNullOrEmpty($keptInstaller) -and (Test-Path -LiteralPath $keptInstaller)) {
+        $keptSize = (Get-Item -LiteralPath $keptInstaller).Length
+    }
+    Check ($keptSize -gt 0) ('kept installer is not empty: ' + $keptSize + ' bytes')
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== retry: reused installer installs without downloading again =="
+    # ------------------------------------------------------------------
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'good', '--config', $customCfg,
+                      '--installer', $keptInstaller)
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('retry with the kept installer succeeds: ' + $r.map['ERROR'])
+    Check ($r.map['REUSED_DOWNLOAD'] -eq '1') 'retry reuses the kept installer'
+    Check ($r.map['TEMP_FILE'] -eq $keptInstaller) 'retry operates on the same installer file'
+    Check ($r.map['TEMP_EXISTS'] -eq '0' -and $r.map['TEMP_CLEANED'] -eq '1') `
+        'installer deleted automatically after a successful upgrade'
+    Check ((Get-Content -LiteralPath (Join-Path $goodDir 'Good.exe') -Raw) -eq 'NEW-EXE') 'retry applied the payload'
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== running app: wait for close, then continue installing =="
+    # ------------------------------------------------------------------
+    $waitProc = Start-Process -FilePath (Join-Path $waitAppDir 'waitrun.exe') `
+                              -ArgumentList '/c ping -n 9 127.0.0.1 >nul' -PassThru -WindowStyle Hidden
+    try {
+        $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'waitapp', '--config', $customCfg,
+                          '--no-backup', '--wait-for-close', '40')
+    } finally {
+        Get-Process -Id $waitProc.Id -ErrorAction SilentlyContinue | Stop-Process -Force
+    }
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('upgrade waits for the running app and then succeeds: ' + $r.map['ERROR'])
+    Check ($r.map['WAITING_FOR_CLOSE'] -eq '1') 'upgrade reports that it waited for the app to close'
+    Check ($r.map['STAGES'] -match 'extracting,waiting-for-close,applying,succeeded') `
+        ('waiting state is part of the pipeline: ' + $r.map['STAGES'])
+    Check ($r.map['TEMP_EXISTS'] -eq '0') 'installer deleted after the waiting upgrade succeeded'
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== running app: wait timeout keeps the installer for retry =="
+    # ------------------------------------------------------------------
+    $waitProc = Start-Process -FilePath (Join-Path $waitAppDir 'waitrun.exe') `
+                              -ArgumentList '/c ping -n 12 127.0.0.1 >nul' -PassThru -WindowStyle Hidden
+    try {
+        $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'waitapp', '--config', $customCfg,
+                          '--no-backup', '--wait-for-close', '1')
+    } finally {
+        Get-Process -Id $waitProc.Id -ErrorAction SilentlyContinue | Stop-Process -Force
+    }
+    Check ($r.exit -ne 0 -and $r.map['OK'] -eq '0') 'wait timeout fails the upgrade'
+    Check ($r.map['ERROR_CODE'] -eq 'app-running') ('wait timeout error code: ' + $r.map['ERROR_CODE'])
+    Check ($r.map['WAITING_FOR_CLOSE'] -eq '1') 'wait timeout reports the waiting state'
+    Check ($r.map['INSTALLER_KEPT'] -eq '1') 'wait timeout keeps the installer for retry'
+    $waitKept = $r.map['TEMP_FILE']
+    Check ($r.map['EXTRACT_EXISTS'] -eq '0') 'wait timeout still removes the extract directory'
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'waitapp', '--config', $customCfg,
+                      '--no-backup', '--wait-for-close', '40', '--installer', $waitKept)
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('retry after the app closed succeeds: ' + $r.map['ERROR'])
+    Check ($r.map['REUSED_DOWNLOAD'] -eq '1') 'retry after the app closed reuses the installer'
+    Check ($r.map['TEMP_EXISTS'] -eq '0') 'installer deleted after the retried upgrade succeeded'
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== official updater: in-place upgrade, no download, no system drive =="
+    # ------------------------------------------------------------------
+    # Hermes Desktop has no installable payload: the tool must delegate to the
+    # application's own updater and keep the existing install directory.  cmd.exe
+    # stands in for that updater so the pipeline is exercised deterministically.
+    $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $officialDir = Join-Path $work 'apps\OfficialApp'
+    $officialFailDir = Join-Path $work 'apps\OfficialFailApp'
+    $officialMissingDir = Join-Path $work 'apps\OfficialMissingApp'
+    $officialEnvDir = Join-Path $work 'apps\OfficialEnvApp'
+    New-FixtureApp $officialDir 'OfficialApp.exe' '1.0.0'
+    New-FixtureApp $officialFailDir 'OfficialFailApp.exe' '1.0.0'
+    New-FixtureApp $officialMissingDir 'OfficialMissingApp.exe' '1.0.0'
+    New-FixtureApp $officialEnvDir 'OfficialEnvApp.exe' '1.0.0'
+    $officialCfg = Join-Path $work 'official.ini'
+    Write-TextFile $officialCfg (@(
+        '[detect]'
+        'catalog=0'
+        'discover=0'
+        'roots='
+        ''
+        '[software.official]'
+        'name=OfficialApp'
+        ('path1=' + (Join-Path $officialDir 'OfficialApp.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        'mechanism=official-updater'
+        ('updaterPath=' + $cmdExe)
+        'updaterArgs=/c echo official-updater-ran'
+        'updaterTimeoutSeconds=60'
+        ''
+        '[software.officialfail]'
+        'name=OfficialFailApp'
+        ('path1=' + (Join-Path $officialFailDir 'OfficialFailApp.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        'mechanism=official-updater'
+        ('updaterPath=' + $cmdExe)
+        'updaterArgs=/c exit 3'
+        'updaterTimeoutSeconds=60'
+        ''
+        '[software.officialmissing]'
+        'name=OfficialMissingApp'
+        ('path1=' + (Join-Path $officialMissingDir 'OfficialMissingApp.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        'mechanism=official-updater'
+        'updaterPath=bin\no-such-updater.exe'
+        ''
+        '[software.officialc]'
+        'name=OfficialCApp'
+        ('path1=' + (Join-Path $env:SystemRoot 'System32\notepad.exe'))
+        'requireElectron=0'
+        'versionSource=static'
+        'mechanism=official-updater'
+        ('updaterPath=' + $cmdExe)
+        'updaterArgs=/c exit 0'
+        ''
+        '[software.officialenv]'
+        'name=OfficialEnvApp'
+        ('path1=' + (Join-Path $officialEnvDir 'OfficialEnvApp.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        'mechanism=official-updater'
+        ('updaterPath=' + $cmdExe)
+        'updaterArgs=/c echo %EBC_TEST_HOME%>pinned.txt'
+        'updaterHomeEnv=EBC_TEST_HOME'
+        'updaterTimeoutSeconds=60'
+    ) -join "`r`n")
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $officialCfg, '--offline')
+    Check ($r.map['ROW0_MECHANISM'] -eq 'official-updater') ('official entry reports its mechanism: ' + $r.map['ROW0_MECHANISM'])
+    Check ($r.map['ROW0_BUTTON'] -eq 'upgrade') ('official entry is upgradable without a download URL: ' + $r.map['ROW0_BUTTON'])
+
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'official', '--config', $officialCfg, '--no-backup')
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('official updater upgrade succeeds: ' + $r.map['ERROR'])
+    Check ($r.map['MECHANISM'] -eq 'official-updater') 'upgrade reports the official-updater mechanism'
+    Check ($r.map['STAGES'] -match 'running-updater,succeeded') ('official path runs the updater: ' + $r.map['STAGES'])
+    Check ($r.map['UPDATER_EXIT'] -eq '0') ('updater exit code reported: ' + $r.map['UPDATER_EXIT'])
+    Check ($r.map['TEMP_FILE'] -eq '') 'official path downloads nothing'
+    Check ((Get-Content -LiteralPath (Join-Path $officialDir 'OfficialApp.exe') -Raw) -eq 'OLD-EXE-1.0.0') `
+        'official path leaves the install directory untouched'
+    Check ($r.map['LOG_COUNT'] -match '^\d+$') 'official path logs the updater run'
+
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'officialfail', '--config', $officialCfg, '--no-backup')
+    Check ($r.exit -ne 0 -and $r.map['OK'] -eq '0') 'failing official updater fails the upgrade'
+    Check ($r.map['ERROR_CODE'] -eq 'updater-failed') ('failing updater error code: ' + $r.map['ERROR_CODE'])
+    Check ($r.map['UPDATER_EXIT'] -eq '3') ('failing updater exit code reported: ' + $r.map['UPDATER_EXIT'])
+
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'officialmissing', '--config', $officialCfg, '--no-backup')
+    Check ($r.map['OK'] -eq '0' -and $r.map['ERROR_CODE'] -eq 'updater-missing') `
+        ('missing updater is reported before running anything: ' + $r.map['ERROR_CODE'])
+
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'officialc', '--config', $officialCfg, '--no-backup')
+    Check ($r.map['OK'] -eq '0' -and $r.map['ERROR_CODE'] -eq 'system-drive-refused') `
+        ('system drive installs are refused: ' + $r.map['ERROR_CODE'])
+    Check ($r.map['TEMP_FILE'] -eq '') 'system drive refusal downloads nothing'
+
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'officialenv', '--config', $officialCfg, '--no-backup')
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('env-pinned updater succeeds: ' + $r.map['ERROR'])
+    $pinned = Join-Path $officialEnvDir 'pinned.txt'
+    Check (Test-Path -LiteralPath $pinned) 'updater runs in the existing install directory'
+    if (Test-Path -LiteralPath $pinned) {
+        $pinnedValue = (Get-Content -LiteralPath $pinned -Raw).Trim()
+        Check ($pinnedValue -ieq $officialEnvDir) ('updaterHomeEnv is pinned to the install directory: ' + $pinnedValue)
+    }
 
     # ------------------------------------------------------------------
     Write-Host "`n== upgrade failure: download failure never extracts or applies =="
@@ -647,8 +1135,90 @@ try {
     Check ($r.map['SECOND_START'] -eq 'allowed') ('different software may upgrade concurrently: ' + $r.map['SECOND_START'])
 
     # ------------------------------------------------------------------
+    Write-Host "`n== upgrade: versioned layout activation record (WorkBuddy style) =="
+    # ------------------------------------------------------------------
+    # WorkBuddy 5.12.3+ keeps every release in versions/<ver>/ and only starts a
+    # version listed in activation.record.  The official installer writes that
+    # record; a file-copy upgrade must do the same or the launcher refuses with
+    # "The application cannot start safely."
+    $vlAppDir = Join-Path $work 'apps\VersionedApp'
+    New-FixtureApp $vlAppDir 'VersionedApp.exe' '1.0.0'
+    function New-VersionedPayload([string]$version) {
+        $stage = Join-Path $work ('vl-stage-' + $version)
+        if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+        $versionDir = Join-Path $stage ('versions\' + $version)
+        New-Item -ItemType Directory -Force -Path $versionDir | Out-Null
+        Set-Content -LiteralPath (Join-Path $stage 'VersionedApp.exe') -Value ('VL-EXE-' + $version) -Encoding ASCII -NoNewline
+        Set-Content -LiteralPath (Join-Path $versionDir 'app.bin') -Value ('VL-APP-' + $version) -Encoding ASCII -NoNewline
+        Set-Content -LiteralPath (Join-Path $versionDir '.versioned-layout-complete.json') `
+            -Value ('{"version":"' + $version + '","executable":"app.bin","inventory":[]}') -Encoding ASCII -NoNewline
+        $payload = Join-Path $work ('vl-payload-' + $version + '.7z')
+        if (Test-Path $payload) { Remove-Item $payload -Force }
+        & $sevenZip a $payload (Join-Path $stage '*') -y | Out-Null
+        return 'file:///' + ($payload -replace '\\', '/')
+    }
+    function New-VersionedConfig([string]$feedUrl) {
+        $cfg = Join-Path $work 'versioned.ini'
+        Write-TextFile $cfg (@(
+            '[detect]'
+            'discover=0'
+            'catalog=0'
+            'roots='
+            ''
+            '[software.versioned]'
+            'name=VersionedApp'
+            ('path1=' + (Join-Path $vlAppDir 'VersionedApp.exe'))
+            'requireElectron=1'
+            'versionSource=json-api'
+            ('versionUrl=' + $feedUrl)
+            'jsonVersionField=version'
+            'jsonUrlField=url'
+        ) -join "`r`n")
+        return $cfg
+    }
+
+    $feedUrl1 = Join-Path $work 'vl-feed-1.json'
+    $vlUrl1 = New-VersionedPayload '9.9.9'
+    Write-TextFile $feedUrl1 ('{"version":"9.9.9","url":"' + $vlUrl1 + '"}')
+    $vlCfg = New-VersionedConfig ('file:///' + ($feedUrl1 -replace '\\', '/'))
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'versioned', '--config', $vlCfg, '--no-backup')
+    Check ($r.map['OK'] -eq '1') ('versioned layout upgrade succeeds: ' + $r.map['ERROR'])
+    $recordPath = Join-Path $vlAppDir 'activation.record'
+    Check (Test-Path $recordPath) 'activation.record is written for a versioned layout'
+    if (Test-Path $recordPath) {
+        $record = @(Get-Content -LiteralPath $recordPath)
+        Check ($record.Count -ge 5 -and $record[0] -eq 'WB-ACTIVATION-1') ('activation.record magic: ' + $record[0])
+        Check ($record[1] -eq '1') ('first activation uses revision 1: ' + $record[1])
+        Check ($record[2] -eq 'healthy') ('activation state is healthy: ' + $record[2])
+        Check ($record[3] -eq '9.9.9') ('activation points at the staged version: ' + $record[3])
+        Check ($record[4] -eq '-') ('first activation has no previous version: ' + $record[4])
+    }
+
+    # A second version bumps the revision and records the superseded version.
+    $feedUrl2 = Join-Path $work 'vl-feed-2.json'
+    $vlUrl2 = New-VersionedPayload '9.9.10'
+    Write-TextFile $feedUrl2 ('{"version":"9.9.10","url":"' + $vlUrl2 + '"}')
+    $vlCfg2 = New-VersionedConfig ('file:///' + ($feedUrl2 -replace '\\', '/'))
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'versioned', '--config', $vlCfg2, '--no-backup')
+    Check ($r.map['OK'] -eq '1') ('second versioned upgrade succeeds: ' + $r.map['ERROR'])
+    if (Test-Path $recordPath) {
+        $record = @(Get-Content -LiteralPath $recordPath)
+        Check ($record[1] -eq '2') ('second activation increments the revision: ' + $record[1])
+        Check ($record[3] -eq '9.9.10') ('second activation points at the new version: ' + $record[3])
+        Check ($record[4] -eq '9.9.9') ('second activation records the previous version: ' + $record[4])
+    }
+    Check (-not (Test-Path (Join-Path $goodDir 'activation.record'))) 'flat payloads do not get an activation record'
+
+    # ------------------------------------------------------------------
     Write-Host "`n== GUI: tabs, click regions, ignore persistence, dialog centering, resize =="
     # ------------------------------------------------------------------
+    # A leftover instance from an earlier run wins the single-instance mutex and
+    # makes every GUI check fail; close it before starting the test instance.
+    Get-Process electron-builder-checked -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.CloseMainWindow() | Out-Null }
+    Start-Sleep -Milliseconds 800
+    Get-Process electron-builder-checked -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Milliseconds 300
     Add-Type @"
 using System;
 using System.Text;
@@ -756,6 +1326,9 @@ public static class EbcWin {
     public static void ButtonClick(IntPtr button) {
         PostMessage(button, 0x00F5, IntPtr.Zero, IntPtr.Zero);
     }
+    public static int CheckState(IntPtr box) {
+        return (int)SendMessage(box, 0x00F0, IntPtr.Zero, IntPtr.Zero);   // BM_GETCHECK
+    }
     public static int ItemCount(IntPtr list) {
         return (int)SendMessage(list, 0x1004, IntPtr.Zero, IntPtr.Zero); // LVM_GETITEMCOUNT
     }
@@ -771,6 +1344,25 @@ public static class EbcWin {
         if (h == IntPtr.Zero) return "";
         var sb = new StringBuilder(2048); GetWindowText(h, sb, 2048);
         return sb.ToString();
+    }
+    // GetWindowText cannot read the text of an EDIT control owned by another
+    // process; WM_GETTEXT is marshalled by the system and can.  SendMessageW is
+    // required here: the generic SendMessage above maps to SendMessageA, which
+    // would hand the control an ANSI buffer and return ANSI bytes.
+    [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wp, IntPtr lp);
+    public static string EditTextById(IntPtr parent, int id) {
+        IntPtr h = FindChildById(parent, id);
+        if (h == IntPtr.Zero) return "";
+        int len = (int)SendMessageW(h, 0x000E, IntPtr.Zero, IntPtr.Zero);   // WM_GETTEXTLENGTH
+        if (len <= 0) return "";
+        IntPtr buf = Marshal.AllocHGlobal((len + 1) * 2);
+        try {
+            SendMessageW(h, 0x000D, (IntPtr)(len + 1), buf);                // WM_GETTEXT
+            return Marshal.PtrToStringUni(buf) ?? "";
+        } finally {
+            Marshal.FreeHGlobal(buf);
+        }
     }
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hWnd);
     public static string ListGeometry(IntPtr list) {
@@ -889,8 +1481,39 @@ public static class EbcWin {
             $offset = ([EbcWin]::CenterOffset($dlg, $mainHwnd)).Split('|')
             Check ([Math]::Abs([int]$offset[0]) -le 3 -and [Math]::Abs([int]$offset[1]) -le 3) `
                 ('dialog is centered on the main window (offset=' + $offset[0] + ',' + $offset[1] + ')')
-            [EbcWin]::PostMessage($dlg, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null  # WM_CLOSE
-            Start-Sleep -Milliseconds 800
+            # sub-directory traversal option is offered and reaches the detection config
+            $recurse = [EbcWin]::FindChildById($dlg, 2016)
+            Check ($recurse -ne [IntPtr]::Zero) 'custom paths dialog offers the sub-directory option'
+            if ($recurse -ne [IntPtr]::Zero) {
+                Check ([EbcWin]::CheckState($recurse) -eq 0) 'sub-directory option is off by default'
+                [EbcWin]::ButtonClick($recurse)
+                Start-Sleep -Milliseconds 250
+                Check ([EbcWin]::CheckState($recurse) -eq 1) 'sub-directory option can be enabled'
+                $okButton = [EbcWin]::FindChildById($dlg, 1)
+                [EbcWin]::ButtonClick($okButton)
+                Start-Sleep -Milliseconds 1500
+                $logText = [EbcWin]::EditTextById($mainHwnd, 2009)
+                Check ($logText -match ([char]0x5305 + [char]0x542B + [char]0x5B50 + [char]0x76EE + [char]0x5F55)) `
+                    'accepting the dialog reports the recursive scan'
+                # the choice stays active for the session
+                [EbcWin]::ButtonClick($pathsButton)
+                $dlg2 = [IntPtr]::Zero
+                for ($i = 0; $i -lt 80 -and $dlg2 -eq [IntPtr]::Zero; $i++) {
+                    Start-Sleep -Milliseconds 100
+                    $dlg2 = [EbcWin]::FindDialog([uint32]$gui.Id)
+                }
+                Check ($dlg2 -ne [IntPtr]::Zero) 'custom detection paths dialog re-opens'
+                if ($dlg2 -ne [IntPtr]::Zero) {
+                    $recurse2 = [EbcWin]::FindChildById($dlg2, 2016)
+                    Check ($recurse2 -ne [IntPtr]::Zero -and [EbcWin]::CheckState($recurse2) -eq 1) `
+                        'recursive option stays selected in this session'
+                    [EbcWin]::PostMessage($dlg2, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null  # WM_CLOSE
+                    Start-Sleep -Milliseconds 900
+                }
+            } else {
+                [EbcWin]::PostMessage($dlg, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+                Start-Sleep -Milliseconds 800
+            }
         }
 
         # clicking the name text opens the folder; clicking the empty part of the name cell does not
@@ -905,7 +1528,12 @@ public static class EbcWin {
         }
         Check ($openedByName -gt 0) 'clicking the software name opens its folder'
         [EbcWin]::CloseWindowsWithTitle('GuiApp', [uint32]$gui.Id)
-        Start-Sleep -Milliseconds 700
+        # Explorer may close slowly; wait until no folder window is left so the next
+        # assertion measures the blank click only.
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 100
+            if ([EbcWin]::CountWindowsWithTitle('GuiApp', [uint32]$gui.Id) -eq 0) { break }
+        }
 
         $blankX = [Math]::Max(120, $nameWidth - 30)
         [EbcWin]::ClickAt($list, $blankX, $rowY)
@@ -1031,9 +1659,12 @@ public static class EbcWin {
         $row = Get-Row $r.map 'codebuddy'
         if ($row) {
             Check ($row['LATEST'] -match '^\d+\.\d+\.\d+$') 'CodeBuddy latest displays only three components'
-            Check ($row['BUTTON'] -eq 'up-to-date') `
-                ('CodeBuddy same displayed version is not upgradable: ' + $row['BUTTON'])
-            Check ($row['STATUS'] -eq 'up-to-date') ('CodeBuddy status column: ' + $row['STATUS'])
+            # The host may run an older build than the served latest (4.12.4 vs
+            # 5.0.0), so only equal displayed versions must suppress the upgrade.
+            $expectedCodeBuddy = if ($row['CURRENT'] -eq $row['LATEST']) { 'up-to-date' } else { 'upgrade' }
+            Check ($row['BUTTON'] -eq $expectedCodeBuddy) `
+                ('CodeBuddy action matches its displayed versions (' + $row['CURRENT'] + ' vs ' + $row['LATEST'] + '): ' + $row['BUTTON'])
+            Check ($row['STATUS'] -eq $expectedCodeBuddy) ('CodeBuddy status column: ' + $row['STATUS'])
         }
     }
 }

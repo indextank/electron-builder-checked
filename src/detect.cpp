@@ -31,6 +31,21 @@ std::wstring ReplaceAll(std::wstring text, const std::wstring& from, const std::
     return out;
 }
 
+// Decodes a JSON string body (the bytes between the quotes).
+std::string JsonUnescape(const std::string& json, size_t begin, size_t end) {
+    std::string out;
+    for (size_t i = begin; i < end && i < json.size(); ++i) {
+        char c = json[i];
+        if (c == '\\' && i + 1 < end && i + 1 < json.size()) {
+            char n = json[++i];
+            out.push_back(n == 'n' ? '\n' : n == 't' ? '\t' : n);
+            continue;
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
 std::string JsonStringField(const std::string& json, const std::wstring& field) {
     std::string needle = "\"" + W2U8(field) + "\"";
     size_t pos = json.find(needle);
@@ -40,23 +55,96 @@ std::string JsonStringField(const std::string& json, const std::wstring& field) 
     ++pos;
     while (pos < json.size() && isspace((unsigned char)json[pos])) ++pos;
     if (pos >= json.size() || json[pos] != '"') return std::string();
-    std::string out;
     for (size_t i = pos + 1; i < json.size(); ++i) {
-        char c = json[i];
-        if (c == '\\' && i + 1 < json.size()) {
-            char n = json[++i];
-            out.push_back(n == 'n' ? '\n' : n == 't' ? '\t' : n);
-            continue;
-        }
-        if (c == '"') break;
-        out.push_back(c);
+        if (json[i] == '\\' && i + 1 < json.size()) { ++i; continue; }
+        if (json[i] == '"') return JsonUnescape(json, pos + 1, i);
     }
-    return out;
+    return std::string();
+}
+
+// Locates the value of `key` inside the region [from,to) of a JSON document and
+// returns its span (quotes included for strings).  Strings are skipped while
+// matching braces so a '{' inside a message cannot unbalance the walk.
+bool JsonValueSpan(const std::string& json, size_t from, size_t to, const std::wstring& key,
+                   size_t& begin, size_t& end) {
+    const std::string needle = "\"" + W2U8(key) + "\"";
+    size_t at = json.find(needle, from);
+    if (at == std::string::npos || at + needle.size() > to) return false;
+    size_t colon = json.find(':', at + needle.size());
+    if (colon == std::string::npos || colon >= to) return false;
+    size_t p = colon + 1;
+    while (p < to && isspace((unsigned char)json[p])) ++p;
+    if (p >= to) return false;
+    begin = p;
+    if (json[p] == '"') {
+        for (size_t i = p + 1; i < to; ++i) {
+            if (json[i] == '\\') { ++i; continue; }
+            if (json[i] == '"') { end = i + 1; return true; }
+        }
+        return false;
+    }
+    if (json[p] == '{' || json[p] == '[') {
+        const char open = json[p];
+        const char close = open == '{' ? '}' : ']';
+        int depth = 0;
+        for (size_t i = p; i < to; ++i) {
+            if (json[i] == '"') {
+                for (++i; i < to; ++i) {
+                    if (json[i] == '\\') { ++i; continue; }
+                    if (json[i] == '"') break;
+                }
+                continue;
+            }
+            if (json[i] == open) ++depth;
+            else if (json[i] == close && --depth == 0) { end = i + 1; return true; }
+        }
+        return false;
+    }
+    size_t i = p;
+    while (i < to && json[i] != ',' && json[i] != '}' && json[i] != ']' && !isspace((unsigned char)json[i])) ++i;
+    end = i;
+    return end > begin;
+}
+
+// Nested field access such as "platforms.win-x64.version".
+std::string JsonPathField(const std::string& json, const std::vector<std::wstring>& segments) {
+    size_t from = 0, to = json.size();
+    for (size_t i = 0; i < segments.size(); ++i) {
+        size_t begin = 0, end = 0;
+        if (!JsonValueSpan(json, from, to, segments[i], begin, end)) return std::string();
+        if (i + 1 == segments.size()) {
+            if (end <= begin + 1 || json[begin] != '"') return std::string();
+            return JsonUnescape(json, begin + 1, end - 1);
+        }
+        if (json[begin] != '{') return std::string();
+        from = begin + 1;
+        if (end <= from + 1) return std::string();
+        to = end - 1;
+    }
+    return std::string();
 }
 
 // Reads a field from a JSON body, falling back to YAML/plain "field: value" text.
 // Some update feeds (electron-updater yml) are not JSON but carry the same keys.
+// A dotted field name addresses a nested object (e.g. "platforms.win-x64.version").
 std::string TextFieldValue(const std::string& body, const std::wstring& field) {
+    if (field.find(L'.') != std::wstring::npos) {
+        std::vector<std::wstring> segments;
+        std::wstring current;
+        for (wchar_t c : field) {
+            if (c == L'.') {
+                if (!current.empty()) segments.push_back(current);
+                current.clear();
+            } else {
+                current.push_back(c);
+            }
+        }
+        if (!current.empty()) segments.push_back(current);
+        if (!segments.empty()) {
+            std::string nested = JsonPathField(body, segments);
+            if (!nested.empty()) return nested;
+        }
+    }
     std::string jsonValue = JsonStringField(body, field);
     if (!jsonValue.empty()) return jsonValue;
 
@@ -342,6 +430,11 @@ bool ResolveLatestVersion(const SoftwareConfigEntry& entry, VersionFeedResult& o
 namespace {
 
 bool HasUpgradeSource(const SoftwareConfigEntry& e) {
+    // A delegated (official-updater) entry needs no download URL: the app's own
+    // updater performs the work, so the executable path is the only requirement.
+    if (e.mechanism == UpgradeMechanism::OfficialUpdater) {
+        return !e.updaterPath.empty();
+    }
     switch (e.versionSource) {
     case VersionSourceKind::Static:
         return !e.downloadUrl.empty();
@@ -364,8 +457,17 @@ std::wstring LowerKey(const std::wstring& text) {
     return out;
 }
 
+// Discovery depth and scan budget: an opt-in recursive scan of a custom
+// detection path must never turn into an unbounded walk of a whole drive.
+constexpr uint32_t kMaxDiscoveryDepth = 6;
+constexpr uint64_t kMaxDiscoveryDirs = 40000;
+
 std::wstring PathCategorySuffix(const std::wstring& exePath) {
     std::wstring lower = LowerKey(exePath);
+    // "Install for all users" in an electron-builder NSIS setup lands in Program Files.
+    if (lower.find(L"\\program files\\") != std::wstring::npos ||
+        lower.find(L"\\program files (x86)\\") != std::wstring::npos)
+        return L"（全用户安装）";
     if (lower.find(L"\\appdata\\local\\programs\\") != std::wstring::npos)
         return L"（默认安装）";
     if (lower.rfind(L"d:\\common\\codetools\\", 0) == 0) return L"（便携目录）";
@@ -462,6 +564,15 @@ DetectionStatus DetectSoftware(const DetectionConfig& config,
             std::wstring path = ExpandEnvVars(configuredPath);
             if (!FileExists(path)) continue;
             if (!seenPaths.insert(LowerKey(path)).second) continue;
+            // A leftover partial copy (exe + app.asar without the Chromium runtime)
+            // cannot start; listing it would show a second, unupgradable row for the
+            // same application.  Mark the directory as handled so discovery does not
+            // re-add it either.
+            if (LooksLikeIncompleteElectronInstall(ParentDir(path))) {
+                coveredDirs.push_back(LowerKey(ParentDir(path)));
+                if (log) log(L"[检测] 跳过不完整的安装（缺少 Chromium 运行时文件）: " + ParentDir(path));
+                continue;
+            }
             existing.push_back(path);
         }
         if (existing.empty()) {
@@ -515,61 +626,109 @@ DetectionStatus DetectSoftware(const DetectionConfig& config,
         }
     }
 
-    // --- discovery: scan roots one level deep for unlisted Electron apps -----
+    // --- discovery: scan roots for Electron apps not listed in the catalogue -----
     std::vector<SoftwareRow> discoveredRows;
     if (config.discover) {
-        std::vector<std::wstring> roots;
+        // Applications that are already known by executable name keep their
+        // catalogue entry (and therefore their upgrade source) even when they
+        // were installed outside the registered folders.
+        std::map<std::wstring, size_t> byExeName;
+        for (size_t i = 0; i < config.software.size(); i++) {
+            const SoftwareConfigEntry& entry = config.software[i];
+            if (!HasUpgradeSource(entry)) continue;
+            for (const auto& configuredPath : entry.exePaths) {
+                std::wstring name = LowerKey(FileNameOf(ExpandEnvVars(configuredPath)));
+                if (!name.empty()) byExeName.emplace(name, i);
+            }
+        }
+        struct RootSpec { std::wstring path; uint32_t depth; };
+        std::vector<RootSpec> roots;
         std::set<std::wstring> seenRoots;
-        for (const auto& configuredRoot : config.defaultRoots) {
+        auto addRoot = [&](const std::wstring& configuredRoot, uint32_t depth) {
             std::wstring root = ExpandEnvVars(configuredRoot);
-            if (root.empty() || !seenRoots.insert(LowerKey(root)).second) continue;
-            roots.push_back(root);
-        }
-        for (const auto& configuredRoot : config.customRoots) {
-            std::wstring root = ExpandEnvVars(configuredRoot);
-            if (root.empty() || !seenRoots.insert(LowerKey(root)).second) continue;
-            roots.push_back(root);
-        }
+            if (root.empty() || !seenRoots.insert(LowerKey(root)).second) return;
+            roots.push_back(RootSpec{ root, depth });
+        };
+        for (const auto& configuredRoot : config.defaultRoots) addRoot(configuredRoot, 1);
+        const uint32_t customDepth = config.recursiveCustomRoots ? kMaxDiscoveryDepth : 1;
+        for (const auto& configuredRoot : config.customRoots) addRoot(configuredRoot, customDepth);
+
         std::set<std::wstring> seenDirs(reservedDirs.begin(), reservedDirs.end());
         seenDirs.insert(coveredDirs.begin(), coveredDirs.end());
-        for (const auto& root : roots) {
-            if (!DirExists(root)) continue;
+        uint64_t scannedDirs = 0;
+
+        auto addDiscoveredRow = [&](const std::wstring& dir, const std::wstring& dirName,
+                                    const std::wstring& key) {
+            std::wstring exe = FindAppExecutable(dir);
+            if (exe.empty()) return;
+            const SoftwareConfigEntry* mapped = nullptr;
+            size_t mappedIndex = 0;
+            auto it = byExeName.find(LowerKey(FileNameOf(exe)));
+            if (it != byExeName.end()) {
+                mapped = &config.software[it->second];
+                mappedIndex = it->second;
+            }
+            SoftwareRow row;
+            row.id = mapped ? mapped->id : L"auto:" + SanitizeNameForFile(dirName);
+            bool autoIgnored = IsSoftwareIdIgnored(ignoredIds, row.id);
+            if (autoIgnored && !includeIgnored) return;   // ignored software stays hidden
+            row.configIndex = mapped ? (int)mappedIndex : -1;
+            row.name = mapped ? mapped->name + L"（扫描发现）" : BaseNameNoExt(exe);
+            row.exePath = exe;
+            row.installDir = dir;
+            row.portableDir = dir;
+            row.key = row.id + L"#" + key;
+            row.ignored = autoIgnored;
+            row.canUpgrade = mapped ? HasUpgradeSource(*mapped) : false;
+            row.version.current = DetectCurrentVersion(dir, exe);
+            row.version.currentStatus = row.version.current.empty() ? VersionStatus::Unknown : VersionStatus::Known;
+            discoveredRows.push_back(row);
+        };
+
+        // Roots are walked at most `depth` levels deep. An Electron application
+        // directory ends the walk: its own tree never holds another app.
+        std::function<void(const std::wstring&, uint32_t)> scanDir =
+            [&](const std::wstring& dir, uint32_t depth) {
+            if (!depth || scannedDirs >= kMaxDiscoveryDirs) return;
             WIN32_FIND_DATAW fd;
-            HANDLE h = FindFirstFileW(FixLongPath(JoinPath(root, L"*")).c_str(), &fd);
-            if (h == INVALID_HANDLE_VALUE) continue;
+            HANDLE h = FindFirstFileW(FixLongPath(JoinPath(dir, L"*")).c_str(), &fd);
+            if (h == INVALID_HANDLE_VALUE) return;
+            std::vector<std::wstring> pending;
             do {
                 if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
                 if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-                if (fd.cFileName[0] == L'.') continue;
-                std::wstring dir = JoinPath(root, fd.cFileName);
-                std::wstring key = LowerKey(dir);
-                if (seenDirs.count(key)) continue;
-                if (!LooksLikeElectronPayload(dir)) continue;
-                std::wstring exe = FindAppExecutable(dir);
-                if (exe.empty()) continue;
-                seenDirs.insert(key);
-                SoftwareRow row;
-                row.id = L"auto:" + SanitizeNameForFile(fd.cFileName);
-                bool autoIgnored = IsSoftwareIdIgnored(ignoredIds, row.id);
-                if (autoIgnored && !includeIgnored) continue;  // ignored software stays hidden
-                row.configIndex = -1;
-                row.name = BaseNameNoExt(exe);
-                row.exePath = exe;
-                row.installDir = dir;
-                row.portableDir = dir;
-                row.key = row.id + L"#" + key;
-                row.ignored = autoIgnored;
-                row.canUpgrade = false;
-                row.version.current = DetectCurrentVersion(dir, exe);
-                row.version.currentStatus = row.version.current.empty() ? VersionStatus::Unknown : VersionStatus::Known;
-                discoveredRows.push_back(row);
+                if (fd.cFileName[0] == L'.' || fd.cFileName[0] == L'$') continue;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;   // junctions/symlinks
+                std::wstring child = JoinPath(dir, fd.cFileName);
+                std::wstring key = LowerKey(child);
+                if (!seenDirs.insert(key).second) continue;
+                ++scannedDirs;
+                if (LooksLikeElectronPayload(child)) {
+                    if (LooksLikeIncompleteElectronInstall(child)) {
+                        if (log) log(L"[检测] 跳过不完整的安装（缺少 Chromium 运行时文件）: " + child);
+                        continue;
+                    }
+                    addDiscoveredRow(child, fd.cFileName, key);
+                    continue;
+                }
+                if (depth > 1) pending.push_back(child);
             } while (FindNextFileW(h, &fd));
             FindClose(h);
+            for (const std::wstring& child : pending) scanDir(child, depth - 1);
+        };
+        for (const RootSpec& root : roots) {
+            if (!DirExists(root.path)) continue;
+            scanDir(root.path, root.depth);
         }
         std::sort(discoveredRows.begin(), discoveredRows.end(),
                   [](const SoftwareRow& a, const SoftwareRow& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
-        if (log && !discoveredRows.empty())
-            log(L"[检测] 自动发现 " + std::to_wstring(discoveredRows.size()) + L" 个未配置的 Electron 软件");
+        if (log && !discoveredRows.empty()) {
+            size_t recognized = 0;
+            for (const SoftwareRow& row : discoveredRows)
+                if (row.id.compare(0, 5, L"auto:") != 0) ++recognized;
+            log(L"[检测] 扫描发现 " + std::to_wstring(discoveredRows.size()) + L" 个未列入检测路径的 Electron 软件" +
+                (recognized ? L"（其中 " + std::to_wstring(recognized) + L" 个匹配内置目录，已关联升级源）" : L""));
+        }
     }
 
     rows = catalogueRows;

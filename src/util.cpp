@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdarg>
 #include <algorithm>
+#include <mutex>
+#include <thread>
 
 std::string W2U8(const std::wstring& s) {
     if (s.empty()) return std::string();
@@ -329,6 +331,128 @@ bool RunProcess(const std::wstring& exePath, const std::wstring& args, DWORD& ex
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
+}
+
+CapturedProcess RunProcessCapture(const std::wstring& exePath, const std::wstring& args,
+                                  const std::wstring& workingDir,
+                                  const std::wstring& envName, const std::wstring& envValue,
+                                  int timeoutSeconds, const std::function<bool()>& cancelled) {
+    CapturedProcess out;
+    std::wstring cmd = L"\"" + exePath + L"\"";
+    if (!args.empty()) cmd += L" " + args;
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE pipeRead = INVALID_HANDLE_VALUE;
+    HANDLE pipeWrite = INVALID_HANDLE_VALUE;
+    if (!CreatePipe(&pipeRead, &pipeWrite, &sa, 0)) {
+        out.error = L"无法创建输出管道（错误码 " + std::to_wstring(GetLastError()) + L"）";
+        return out;
+    }
+    SetHandleInformation(pipeRead, HANDLE_FLAG_INHERIT, 0);
+
+    // The updater may read stdin prompts; give it NUL so it can never block on us.
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, 0, nullptr);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = pipeWrite;
+    si.hStdError = pipeWrite;
+    si.hStdInput = (nul != INVALID_HANDLE_VALUE) ? nul : GetStdHandle(STD_INPUT_HANDLE);
+    if (!si.hStdInput) si.hStdInput = pipeWrite;  // never hand CreateProcess a NULL handle
+
+    // Pin the application's home/install environment variable to the existing
+    // directory, so the official updater works in place and never falls back to a
+    // per-user directory on the system drive.
+    std::wstring oldEnv;
+    bool envSaved = false;
+    if (!envName.empty()) {
+        DWORD need = GetEnvironmentVariableW(envName.c_str(), nullptr, 0);
+        if (need > 0) {
+            oldEnv.resize((size_t)need);
+            DWORD got = GetEnvironmentVariableW(envName.c_str(), &oldEnv[0], (DWORD)oldEnv.size());
+            oldEnv.resize((size_t)got);
+            envSaved = true;
+        }
+        SetEnvironmentVariableW(envName.c_str(), envValue.c_str());
+    }
+
+    std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
+    cmdline.push_back(L'\0');
+    PROCESS_INFORMATION pi{};
+    DWORD flags = CREATE_NO_WINDOW;
+    BOOL started = CreateProcessW(exePath.c_str(), cmdline.data(), nullptr, nullptr, TRUE, flags,
+                                  nullptr, workingDir.empty() ? nullptr : workingDir.c_str(), &si, &pi);
+    if (!started) {
+        out.error = L"启动进程失败（错误码 " + std::to_wstring(GetLastError()) + L"）";
+        CloseHandle(pipeRead);
+        CloseHandle(pipeWrite);
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        if (envSaved) SetEnvironmentVariableW(envName.c_str(), oldEnv.c_str());
+        else if (!envName.empty()) SetEnvironmentVariableW(envName.c_str(), nullptr);
+        return out;
+    }
+    out.started = true;
+    // The parent must drop its copy of the write end; otherwise the reader never
+    // sees end-of-file when the child exits.
+    CloseHandle(pipeWrite);
+
+    constexpr size_t kMaxOutput = 256 * 1024;
+    std::mutex outMutex;
+    std::string collected;
+    std::thread reader([&]() {
+        char buf[4096];
+        DWORD read = 0;
+        while (ReadFile(pipeRead, buf, sizeof(buf), &read, nullptr) && read > 0) {
+            std::lock_guard<std::mutex> lock(outMutex);
+            if (collected.size() < kMaxOutput) {
+                size_t room = kMaxOutput - collected.size();
+                collected.append(buf, read < room ? read : room);
+            }
+        }
+    });
+
+    const int waitSeconds = timeoutSeconds > 0 ? timeoutSeconds : 1800;
+    const uint64_t deadline = GetTickCount64() + (uint64_t)waitSeconds * 1000;
+    for (;;) {
+        DWORD waitResult = WaitForSingleObject(pi.hProcess, 200);
+        if (waitResult == WAIT_OBJECT_0) break;
+        if (cancelled && cancelled()) {
+            out.cancelled = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            break;
+        }
+        if (GetTickCount64() >= deadline) {
+            out.timedOut = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            break;
+        }
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    out.exitCode = code;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+
+    // A detached grandchild can keep the write end open; closing our read end makes
+    // the reader return immediately instead of blocking the upgrade thread forever.
+    CloseHandle(pipeRead);
+    reader.join();
+    {
+        std::lock_guard<std::mutex> lock(outMutex);
+        out.output = U82W(collected);
+    }
+
+    if (envSaved) SetEnvironmentVariableW(envName.c_str(), oldEnv.c_str());
+    else if (!envName.empty()) SetEnvironmentVariableW(envName.c_str(), nullptr);
+    return out;
 }
 
 bool IsProcessRunningFromDirectory(const std::wstring& dir, std::vector<std::wstring>* names) {

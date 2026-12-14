@@ -276,7 +276,7 @@ uint32_t Ver(uint32_t a, uint32_t b, uint32_t c, uint32_t d = 0) {
 }
 
 const uint32_t kMinVersion = Ver(4, 0, 0);     // installers of Inno Setup 4.0.0 ...
-const uint32_t kMaxVersion = Ver(6, 4, 0, 1);  // ... up to 6.4.1 (later releases changed the records)
+const uint32_t kMaxVersion = Ver(6, 7, 0);     // ... up to 6.7.0 (6.5/6.6 changed the records too)
 
 struct KnownVersion {
     const char* id;    // 64-byte identifier; null for undocumented variants
@@ -365,6 +365,7 @@ const KnownVersion kVersions[] = {
     { "Inno Setup Setup Data (6.3.0)", Ver(6, 3, 0), true },
     { "Inno Setup Setup Data (6.4.0)", Ver(6, 4, 0), true },
     { "Inno Setup Setup Data (6.4.0.1)", Ver(6, 4, 0, 1), true },
+    { "Inno Setup Setup Data (6.7.0)", Ver(6, 7, 0), true },
 };
 
 // Versions whose identifier was reused by later releases with different records.
@@ -428,6 +429,8 @@ struct OffsetTable {
     uint32_t loaderVersion = 0;    // earliest Inno Setup version using the loader magic
     uint64_t headerOffset = 0;     // setup headers (setup-0.bin data)
     uint64_t dataOffset = 0;       // file data (setup-1.bin data); 0 when stored in external slices
+    bool modern = false;           // 6.5+ table version 2: 64-bit offsets, 13-byte block headers
+    uint64_t firstBlockOffset = 0; // first compressed block (6.5+ only)
 };
 
 const unsigned char kLoaderMagic[12] = { 'r', 'D', 'l', 'P', 't', 'S', 0xCD, 0xE6, 0xD7, 0x7B, 0x0B, 0x2A };
@@ -462,6 +465,46 @@ bool ParseOffsetTable(HANDLE h, uint64_t at, uint64_t fileSize, OffsetTable& tab
         if (Crc32(buf, p) != LoadU32(buf + p)) return false;   // table CRC
     }
     return true;
+}
+
+// 6.5 and later replace the 32-bit table with version 2: 64-bit file offsets
+// and, in setup-0.bin, the encryption header between the identifier and the
+// first compressed block.
+//
+//   ID[12] Version(u32) TotalSize(u64) OffsetEXE(u64) UncompressedSizeEXE(u32)
+//   CRCEXE(u32) Offset0(u64) Offset1(u64) ReservedPadding(u32) TableCRC(u32)
+//
+bool ParseOffsetTableModern(HANDLE h, uint64_t at, uint64_t fileSize, OffsetTable& table) {
+    unsigned char buf[64];
+    if (at > fileSize || fileSize - at < sizeof(buf) || !ReadAt(h, at, buf, sizeof(buf))) return false;
+    if (LoadU32(buf + 12) < 2) return false;                 // legacy table revision numbering
+    if (Crc32(buf, 60) != LoadU32(buf + 60)) return false;
+    table.modern = true;
+    table.loaderVersion = Ver(6, 5, 0);
+    table.headerOffset = LoadU64(buf + 40);
+    table.dataOffset = LoadU64(buf + 48);
+    if (table.headerOffset > fileSize || fileSize - table.headerOffset < 64 + 4 + 13) return false;
+
+    // The 64-byte identifier is followed by the CRC of the setup encryption
+    // header and the header itself, whose size is not stored anywhere.  Its
+    // length is recovered from the CRC, and the compressed block that follows
+    // has to carry a matching block header CRC as well.
+    unsigned char probe[64 + 4 + 128];
+    uint64_t span = std::min<uint64_t>(fileSize - table.headerOffset, sizeof(probe));
+    if (!ReadAt(h, table.headerOffset, probe, span)) return false;
+    const uint32_t encryptionCrc = LoadU32(probe + 64);
+    const uint64_t encryptionAt = 68;
+    for (uint64_t size = 0; size <= 128 && encryptionAt + size <= span; size++) {
+        if (Crc32(probe + encryptionAt, (size_t)size) != encryptionCrc) continue;
+        uint64_t block = table.headerOffset + encryptionAt + size;
+        unsigned char head[13];
+        if (block > fileSize || fileSize - block < sizeof(head) || !ReadAt(h, block, head, sizeof(head)))
+            continue;
+        if (Crc32(head + 4, 9) != LoadU32(head)) continue;
+        table.firstBlockOffset = block;
+        return true;
+    }
+    return false;
 }
 
 // File offset of the RT_RCDATA resource with id 11111 (the loader offset table).
@@ -550,6 +593,11 @@ LoaderResult LoadOffsets(HANDLE h, uint64_t fileSize, OffsetTable& table) {
     unsigned char magic[12];
     if (!ReadAt(h, at, magic, sizeof(magic))) return NotInnoSetup;
     if (memcmp(magic, kLoaderMagic, sizeof(magic)) != 0) return NotInnoSetup;
+    OffsetTable modern;
+    if (ParseOffsetTableModern(h, at, fileSize, modern)) {
+        table = modern;
+        return InnoSetup;
+    }
     table.loaderVersion = Ver(5, 1, 5);
     return ParseOffsetTable(h, at, fileSize, table) ? InnoSetup : InnoSetupUnknownLoader;
 }
@@ -1081,6 +1129,206 @@ bool ParseSetup(const std::vector<unsigned char>& headerBlock,
     return r2.atEnd();
 }
 
+// Parses the setup headers of the 6.5+ record layout, as written by Inno Setup
+// 6.7.0 (identifier "Inno Setup Setup Data (6.7.0)").  The records are packed
+// and every string is stored as [length][chars] in front of the fixed part:
+//
+//   TSetupHeader          39 String, 4 AnsiString, 94 bytes
+//   TSetupLanguageEntry    4 String, 4 AnsiString, 19 bytes
+//   TSetupCustomMessage    2 String, 4 bytes
+//   TSetupPermissionEntry  0 String, 1 AnsiString
+//   TSetupTypeEntry        4 String, 30 bytes
+//   TSetupComponentEntry   5 String, 39 bytes
+//   TSetupTaskEntry        6 String, 23 bytes
+//   TSetupDirEntry         7 String, 27 bytes
+//   TSetupISSigKeyEntry    3 String
+//   TSetupFileEntry       15 String, 1 AnsiString, 80 bytes
+//   TSetupIconEntry       13 String, 48 bytes
+//   TSetupIniEntry        10 String, 21 bytes
+//   TSetupRegistryEntry    9 String, 29 bytes
+//   TSetupDeleteEntry      7 String, 21 bytes
+//   TSetupRunEntry        13 String, 27 bytes
+//
+// The wizard images are stored as six blobs (classic, small, back and their
+// dynamic-dark variants) followed by the optional decompressor/7-Zip DLLs.
+bool ParseSetupModern(const std::vector<unsigned char>& headerBlock,
+                      const std::vector<unsigned char>& locationBlock, bool encrypted,
+                      ParsedSetup& out) {
+    Reader r(headerBlock.data(), headerBlock.size());
+    auto skip = [&]() { r.SkipText(); };                  // String and AnsiString share the frame
+    auto keep = [&](std::wstring& dst) { return r.Text(dst, true, 1200); };
+
+    // ---- setup header: strings, ANSI strings, fixed part ------------------------
+    std::wstring sevenZipLibraryName;
+    for (int i = 0; i < 39; i++) {
+        std::wstring* dst = nullptr;
+        switch (i) {
+        case 0: dst = &out.appName; break;
+        case 1: dst = &out.appVerName; break;
+        case 4: dst = &out.appPublisher; break;
+        case 9: dst = &out.appVersion; break;
+        case 10: dst = &out.defaultDirName; break;
+        case 12: dst = &out.baseFilename; break;
+        case 33: dst = &sevenZipLibraryName; break;
+        default: break;
+        }
+        if (dst) { if (!keep(*dst)) return false; }
+        else skip();
+    }
+    for (int i = 0; i < 4; i++) skip();     // LicenseText, InfoBeforeText, InfoAfterText, CompiledCodeText
+    if (!r.ok()) return false;
+
+    uint32_t counts[17];
+    for (uint32_t& n : counts) n = r.U32();
+    for (uint32_t n : counts)
+        if (n > kMaxEntries) return false;
+    r.Skip(20);                             // MinVersion, OnlyBelowVersion (TSetupVersionData)
+    r.Skip(8);                              // WizardSizePercentX, WizardSizePercentY
+    r.Skip(2);                              // WizardDarkStyle, WizardImageAlphaFormat
+    r.Skip(12);                             // WizardImageBackColor, WizardSmallImageBackColor, WizardBackColor
+    r.Skip(12);                             // ... and their dynamic-dark variants
+    r.Skip(2);                              // WizardImageOpacity, WizardBackImageOpacity
+    r.Skip(1);                              // WizardLightControlStyling
+    r.Skip(8);                              // ExtraDiskSpaceRequired
+    out.slicesPerDisk = r.U32();
+    if (!out.slicesPerDisk) out.slicesPerDisk = 1;
+    r.Skip(3);                              // UninstallLogMode, DirExistsWarning, PrivilegesRequired
+    r.Skip(1);                              // PrivilegesRequiredOverridesAllowed (set of 2)
+    r.Skip(2);                              // ShowLanguageDialog, LanguageDetectionMethod
+    {
+        uint32_t m = r.U8();                // CompressMethod: stored, zip, bzip2, lzma, lzma2
+        out.compression = m <= 4 ? (int)m : -1;
+    }
+    r.Skip(2);                              // DisableDirPage, DisableProgramGroupPage
+    r.Skip(8);                              // UninstallDisplaySize
+    r.Skip(8);                              // TSetupHeaderOptions (set of 57)
+    if (!r.ok()) return false;
+    out.codepage = 1200;
+    out.encryptionUsed = encrypted;
+    out.fileDeleteAfterInstall = 1u << 3;   // foDeleteAfterInstall
+    out.fileDontCopy = 1u << 19;            // foDontCopy
+
+    // ---- languages ---------------------------------------------------------------
+    for (uint32_t i = 0; i < counts[0]; i++) {
+        for (int s = 0; s < 4; s++) skip();     // Name, LanguageName, DialogFontName, WelcomeFontName
+        for (int s = 0; s < 4; s++) skip();     // Data, LicenseText, InfoBeforeText, InfoAfterText
+        r.Skip(19);                             // LanguageID, 4 font sizes, RightToLeft
+    }
+    // ---- custom messages, permissions, types, components, tasks, dirs, keys -------
+    for (uint32_t i = 0; i < counts[1]; i++) {
+        skip(); skip();
+        r.Skip(4);                              // LangIndex
+    }
+    for (uint32_t i = 0; i < counts[2]; i++) skip();   // Permissions (AnsiString)
+    for (uint32_t i = 0; i < counts[3]; i++) {         // types
+        for (int s = 0; s < 4; s++) skip();
+        r.Skip(30);                             // versions, options, typ, size
+    }
+    for (uint32_t i = 0; i < counts[4]; i++) {         // components
+        for (int s = 0; s < 5; s++) skip();
+        r.Skip(39);
+    }
+    for (uint32_t i = 0; i < counts[5]; i++) {         // tasks
+        for (int s = 0; s < 6; s++) skip();
+        r.Skip(23);
+    }
+    for (uint32_t i = 0; i < counts[6]; i++) {         // directories
+        for (int s = 0; s < 7; s++) skip();
+        r.Skip(27);
+    }
+    for (uint32_t i = 0; i < counts[7]; i++)           // [ISSigKeys] public keys
+        for (int s = 0; s < 3; s++) skip();
+
+    // ---- files -------------------------------------------------------------------
+    out.files.resize(counts[8]);
+    for (InnoFile& file : out.files) {
+        if (!r.Text(file.source, true, 1200) || !r.Text(file.dest, true, 1200)) return false;
+        for (int s = 0; s < 13; s++) skip();    // InstallFontName ... ExtractArchivePassword
+        skip();                                 // Verification.ISSigAllowedKeys (AnsiString)
+        r.Skip(32);                             // Verification.Hash (SHA-256)
+        r.Skip(1);                              // Verification.Typ
+        r.Skip(20);                             // MinVersion, OnlyBelowVersion
+        file.location = r.I32();                // LocationEntry
+        r.Skip(4);                              // Attribs
+        r.Skip(8);                              // ExternalSize
+        r.Skip(2);                              // PermissionsEntry
+        file.options = (uint32_t)ReadSet(r, 57);
+        file.type = r.U8();                     // 0 user file, 1 uninstaller executable
+        if (!r.ok()) return false;
+    }
+
+    // ---- icons, INI, registry, delete, run --------------------------------------
+    for (uint32_t i = 0; i < counts[10]; i++) {
+        for (int s = 0; s < 13; s++) skip();
+        r.Skip(48);                             // GUID, versions, icon index, show cmd, flags, hotkey, options
+    }
+    for (uint32_t i = 0; i < counts[11]; i++) {
+        for (int s = 0; s < 10; s++) skip();
+        r.Skip(21);
+    }
+    for (uint32_t i = 0; i < counts[12]; i++) {
+        for (int s = 0; s < 9; s++) skip();
+        r.Skip(29);
+    }
+    for (uint32_t i = 0; i < counts[13] + counts[14]; i++) {
+        for (int s = 0; s < 7; s++) skip();
+        r.Skip(21);
+    }
+    for (uint32_t i = 0; i < counts[15] + counts[16]; i++) {
+        for (int s = 0; s < 13; s++) skip();
+        r.Skip(27);
+    }
+    if (!r.ok()) return false;
+
+    // ---- wizard images (six lists) and optional helper DLLs ----------------------
+    for (int list = 0; list < 6; list++) {
+        int32_t images = r.I32();
+        if (images < 0) continue;               // same images as the classic list
+        if (images > 1000) return false;
+        for (int32_t i = 0; i < images; i++) {
+            int32_t size = r.I32();
+            if (size < 0) return false;
+            r.Skip((size_t)size);
+        }
+    }
+    if (out.compression == 1 || out.compression == 2) {   // DecompressorDLL (zip / bzip2)
+        int32_t size = r.I32();
+        if (size < 0) return false;
+        r.Skip((size_t)size);
+    }
+    if (!sevenZipLibraryName.empty()) {                   // SevenZipDLL
+        int32_t size = r.I32();
+        if (size < 0) return false;
+        r.Skip((size_t)size);
+    }
+    if (!r.atEnd()) return false;
+
+    // ---- file locations (second block) -------------------------------------------
+    Reader r2(locationBlock.data(), locationBlock.size());
+    out.locations.resize(counts[9]);
+    for (Location& loc : out.locations) {
+        loc.firstSlice = r2.U32();
+        loc.lastSlice = r2.U32();
+        loc.chunkOffset = r2.U64();                 // StartOffset
+        loc.chunkSuboffset = r2.U64();
+        loc.originalSize = r2.U64();
+        loc.chunkCompressedSize = r2.U64();
+        const unsigned char* sum = r2.Bytes(32);    // SHA256Sum
+        if (!sum) return false;
+        memcpy(loc.checksum, sum, 32);
+        loc.checksumKind = Hasher::Sha256;
+        loc.fileTime = r2.U64();                    // TimeStamp
+        r2.Skip(8);                                 // FileVersionMS, FileVersionLS
+        uint64_t flags = ReadSet(r2, 5);            // VersionInfoValid ... ChunkCompressed
+        loc.timestampUtc = (flags & 0x2) != 0;
+        loc.callOptimized = (flags & 0x4) != 0;
+        loc.encrypted = (flags & 0x8) != 0;
+        loc.compressed = (flags & 0x10) != 0;
+        if (!r2.ok()) return false;
+    }
+    return r2.atEnd();
+}
+
 // ---------------------------------------------------------------------------
 // extraction
 // ---------------------------------------------------------------------------
@@ -1238,15 +1486,25 @@ bool InnoEngine::ReadBlock(uint64_t pos, std::vector<unsigned char>& out, uint64
                            std::wstring& error) {
     out.clear();
     next = pos;
-    unsigned char header[12];
-    size_t fixed = _version >= Ver(4, 0, 9) ? 9 : 12;
+    unsigned char header[13];
+    const bool modern = _version >= Ver(6, 5, 0);
+    size_t fixed = modern ? 13 : (_version >= Ver(4, 0, 9) ? 9 : 12);
     if (pos > _fileSize || fixed > _fileSize - pos || !ReadAt(_h, pos, header, fixed)) {
         error = L"Inno Setup 头部块不完整";
         return false;
     }
-    uint32_t stored = 0, baseSize = 0;
+    uint64_t stored = 0;
+    uint32_t baseSize = 0;
     bool compressed = false;
-    if (_version >= Ver(4, 0, 9)) {
+    if (modern) {
+        // TCompressedBlockHeader: CRC32, Int64 stored size, compressed flag.
+        stored = LoadU64(header + 4);
+        compressed = header[12] != 0;
+        if (Crc32(header + 4, 9) != LoadU32(header)) {
+            error = L"Inno Setup 头部块校验失败";
+            return false;
+        }
+    } else if (_version >= Ver(4, 0, 9)) {
         stored = LoadU32(header + 4);
         compressed = header[8] != 0;
         if (Crc32(header + 4, 5) != LoadU32(header)) {
@@ -1267,16 +1525,16 @@ bool InnoEngine::ReadBlock(uint64_t pos, std::vector<unsigned char>& out, uint64
             error = L"Inno Setup 头部块大小异常";
             return false;
         }
-        stored = baseSize + ((baseSize + 4095) / 4096) * 4;
+        stored = (uint64_t)baseSize + ((uint64_t)baseSize + 4095) / 4096 * 4;
     }
-    if (stored > (512u << 20) || pos + fixed + stored > _fileSize) {
+    if (stored > (512ull << 20) || stored > _fileSize - (pos + fixed)) {
         error = L"Inno Setup 头部块大小异常";
         return false;
     }
     std::vector<unsigned char> packed;
-    packed.reserve(stored);
+    packed.reserve((size_t)stored);
     uint64_t at = pos + fixed;
-    uint32_t left = stored;
+    uint64_t left = stored;
     unsigned char chunk[4096];
     while (left) {
         unsigned char crc[4];
@@ -1286,7 +1544,7 @@ bool InnoEngine::ReadBlock(uint64_t pos, std::vector<unsigned char>& out, uint64
         }
         at += 4;
         left -= 4;
-        uint32_t n = std::min<uint32_t>(4096, left);
+        uint32_t n = (uint32_t)std::min<uint64_t>(4096, left);
         if (!ReadAt(_h, at, chunk, n) || Crc32(chunk, n) != LoadU32(crc)) {
             error = L"Inno Setup 头部块数据校验失败";
             return false;
@@ -1372,10 +1630,24 @@ bool InnoEngine::Open(const std::wstring& path, SevenZipEngine* codecs, const Lo
     ParseVersionNumber(id, parsed);
     _info.version = parsed ? VersionText(parsed) : U82W(idText);
     if (!known) {
-        return unsupported(L"不支持的数据版本，当前支持 Inno Setup 4.0.0 - 6.4.1");
+        return unsupported(L"不支持的数据版本，当前支持 Inno Setup 4.0.0 - 6.4.1 与 6.7.0");
     }
     if (known->value < kMinVersion || known->value > kMaxVersion) {
-        return unsupported(L"数据版本过旧，当前支持 Inno Setup 4.0.0 - 6.4.1");
+        return unsupported(L"数据版本过旧，当前支持 Inno Setup 4.0.0 - 6.4.1 与 6.7.0");
+    }
+
+    // 6.5 and later moved the first compressed block behind the setup encryption
+    // header and store its size as 64-bit values in a 13-byte block header.
+    const bool modern = known->value >= Ver(6, 5, 0);
+    bool prologueEncrypted = false;
+    if (modern) {
+        unsigned char encryptionUse = 0;
+        if (offsets.headerOffset > _fileSize || _fileSize - offsets.headerOffset < 69 ||
+            !ReadAt(_h, offsets.headerOffset + 68, &encryptionUse, 1)) {
+            return unsupported(L"安装包头部无效或已损坏");
+        }
+        prologueEncrypted = encryptionUse != 0;   // euNone = 0
+        if (offsets.firstBlockOffset == 0) return unsupported(L"无法识别安装程序加载器布局");
     }
 
     // Ambiguous identifiers are tried with each possible record layout. A
@@ -1398,10 +1670,13 @@ bool InnoEngine::Open(const std::wstring& path, SevenZipEngine* codecs, const Lo
         _unicode = known->unicode;
         std::vector<unsigned char> first, second;
         uint64_t next = 0;
-        if (!ReadBlock(offsets.headerOffset + 64, first, next, parseError)) continue;
+        uint64_t blockStart = modern ? offsets.firstBlockOffset : offsets.headerOffset + 64;
+        if (!ReadBlock(blockStart, first, next, parseError)) continue;
         if (!ReadBlock(next, second, next, parseError)) continue;
         ParsedSetup attempt;
-        if (!ParseSetup(first, second, candidate, known->unicode, attempt)) continue;
+        bool ok = modern ? ParseSetupModern(first, second, prologueEncrypted, attempt)
+                         : ParseSetup(first, second, candidate, known->unicode, attempt);
+        if (!ok) continue;
         if (!known->unicode && attempt.codepage != 1252) {
             ParsedSetup recoded;
             recoded.codepage = attempt.codepage;
@@ -1469,7 +1744,8 @@ bool InnoEngine::Open(const std::wstring& path, SevenZipEngine* codecs, const Lo
 namespace {
 
 struct ChunkKey {
-    uint32_t slice = 0, offset = 0;
+    uint32_t slice = 0;
+    uint64_t offset = 0;
     uint64_t size = 0;
     bool compressed = false;
     bool operator<(const ChunkKey& o) const {
@@ -1688,8 +1964,119 @@ bool ChunkSink::Write(const unsigned char* data, uint32_t size) {
 
 } // namespace
 
+namespace {
+
+// A [Files] entry whose name is an unresolved {code:...} constant is written
+// under the constant's literal text, because the script function that produces
+// the name cannot be evaluated.  During an upgrade the target directory already
+// holds the previous version of that file, so the slot is recovered from the
+// installed file of the same kind (executable, library, XML, cmd/shell script)
+// in the same directory.
+enum class FileKind { Unknown, Executable, Library, Xml, Cmd, Shell };
+
+FileKind ClassifyFileKind(const std::wstring& path) {
+    HANDLE h = CreateFileW(FixLongPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FileKind::Unknown;
+    unsigned char head[4096];
+    DWORD read = 0;
+    ReadFile(h, head, sizeof(head), &read, nullptr);
+    FileKind kind = FileKind::Unknown;
+    if (read >= 0x40 && head[0] == 'M' && head[1] == 'Z') {
+        uint32_t pe = LoadU32(head + 0x3C);
+        unsigned char coff[24];
+        if (pe && ReadAt(h, pe, coff, sizeof(coff)) && LoadU32(coff) == 0x00004550) {
+            const uint16_t characteristics = LoadU16(coff + 4 + 18);
+            kind = (characteristics & 0x2000) ? FileKind::Library : FileKind::Executable;
+        } else {
+            kind = FileKind::Executable;
+        }
+    } else if (read) {
+        size_t at = (read >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF) ? 3 : 0;
+        auto startsWith = [&](const char* text, size_t n) {
+            return read - at >= n && _strnicmp((const char*)head + at, text, n) == 0;
+        };
+        size_t markup = at;
+        while (markup < read && (head[markup] == ' ' || head[markup] == '\t' || head[markup] == '\r' ||
+                                 head[markup] == '\n'))
+            markup++;
+        const bool markupDocument =
+            markup + 1 < read && head[markup] == '<' &&
+            (isalpha((unsigned char)head[markup + 1]) || head[markup + 1] == '!' || head[markup + 1] == '?');
+        if (startsWith("@echo", 5)) kind = FileKind::Cmd;
+        else if (startsWith("#!", 2)) kind = FileKind::Shell;
+        else if (markupDocument) kind = FileKind::Xml;
+    }
+    CloseHandle(h);
+    return kind;
+}
+
+void CollectFilesRelative(const std::wstring& root, const std::wstring& rel,
+                          std::vector<std::wstring>& out) {
+    std::wstring pattern = JoinPath(root, rel.empty() ? L"*" : rel + L"\\*");
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(FixLongPath(pattern).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        std::wstring child = rel.empty() ? std::wstring(fd.cFileName) : rel + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) CollectFilesRelative(root, child, out);
+        else out.push_back(child);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// Renames extracted files whose name is a {code:...} constant to the name the
+// installed copy uses.  Files without an unambiguous counterpart are left as-is.
+uint32_t ResolveScriptedNames(const std::wstring& extractDir, const std::wstring& installDir,
+                              const LogFn& log) {
+    if (installDir.empty() || !DirExists(installDir)) return 0;
+    std::vector<std::wstring> files;
+    CollectFilesRelative(extractDir, L"", files);
+    uint32_t renamed = 0, unresolved = 0;
+    for (const std::wstring& rel : files) {
+        if (rel.find(L"{code$") == std::wstring::npos) continue;
+        const std::wstring parent = ParentDir(rel);
+        const FileKind kind = ClassifyFileKind(JoinPath(extractDir, rel));
+        std::vector<std::wstring> candidates;
+        if (kind != FileKind::Unknown) {
+            std::wstring pattern = JoinPath(installDir, parent.empty() ? L"*" : parent + L"\\*");
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW(FixLongPath(pattern).c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    std::wstring name = fd.cFileName;
+                    if (name.find(L"{code$") != std::wstring::npos) continue;
+                    if (_wcsnicmp(name.c_str(), L"unins", 5) == 0) continue;   // uninstaller data
+                    std::wstring candidateRel = parent.empty() ? name : parent + L"\\" + name;
+                    if (FileExists(JoinPath(extractDir, candidateRel))) continue;
+                    if (ClassifyFileKind(JoinPath(installDir, candidateRel)) != kind) continue;
+                    candidates.push_back(name);
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+        }
+        if (candidates.size() != 1) { ++unresolved; continue; }
+        std::wstring targetRel = parent.empty() ? candidates[0] : parent + L"\\" + candidates[0];
+        std::wstring from = JoinPath(extractDir, rel);
+        std::wstring to = JoinPath(extractDir, targetRel);
+        if (!MoveFileExW(FixLongPath(from).c_str(), FixLongPath(to).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            ++unresolved;
+            continue;
+        }
+        ++renamed;
+        if (log) log(L"Resolved scripted file name: " + rel + L" -> " + targetRel);
+    }
+    if (unresolved && log)
+        log(L"Skipped " + std::to_wstring(unresolved) + L" scripted file name(s) without a matching installed file");
+    return renamed;
+}
+
+} // namespace
+
 bool InnoEngine::Extract(const std::wstring& outDir, const LogFn& log, const ProgressFn& progress,
-                         std::wstring& error) {
+                         std::wstring& error, const std::wstring& installDirHint) {
     error.clear();
     if (_h == INVALID_HANDLE_VALUE) { error = L"Inno Setup 安装包尚未打开"; return false; }
     if (!_info.supported) { error = _info.note.empty() ? L"该 Inno Setup 安装包不受支持" : _info.note; return false; }
@@ -1794,8 +2181,10 @@ bool InnoEngine::Extract(const std::wstring& outDir, const LogFn& log, const Pro
         }
     }
     if (progress) progress(100);
+    const uint32_t resolved = ResolveScriptedNames(outDir, installDirHint, log);
     _summary = L"Extracted " + std::to_wstring(_info.payloadCount) + L" files, " +
                FormatSize(_info.payloadSize) + L"; checksums verified";
+    if (resolved) _summary += L"; " + std::to_wstring(resolved) + L" scripted name(s) restored";
     if (log) log(_summary);
     return true;
 }

@@ -48,6 +48,7 @@
 #define IDC_SW_PATHS_LABEL   2013
 #define IDC_SW_PANEL         2014
 #define IDC_SW_AUTOBACKUP    2015  // software toolbar: auto-backup the old version before overwriting
+#define IDC_SW_PATHS_RECURSE 2016  // custom detection paths dialog: walk sub-directories
 
 #define WM_APP_LOG       (WM_APP + 1)
 #define WM_APP_PROGRESS  (WM_APP + 2)
@@ -58,3 +59,4 @@
 #define WM_SW_UPGRADE_STATE  (WM_APP + 21)
 #define WM_SW_UPGRADE_DONE   (WM_APP + 22)
 #define WM_SW_LOG            (WM_APP + 23)
+#define WM_SW_ASK_CLOSE      (WM_APP + 24)  // worker asks the UI to prompt "close the running app"

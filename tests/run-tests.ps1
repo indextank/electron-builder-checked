@@ -4,6 +4,7 @@
 param(
     [string]$Installer = "D:\Common\CodeTools\DeepSeek Harness\data\@deepseek-aidsh-desktop-updater\pending\deepseek-harness-0.2.1-rc.5-win-x64.exe",
     [string]$InnoInstaller = "E:\Downloads\CursorUserSetup-x64-3.32.4.exe",
+    [string]$ModernInnoInstaller = "E:\Downloads\CodeBuddy-win32-x64-user-5.0.0.exe",
     [switch]$Full
 )
 
@@ -106,6 +107,20 @@ if (Test-Path $InnoInstaller) {
     Write-Host "`n(Inno installer not found, skipping: $InnoInstaller)"
 }
 
+# --- inspect an Inno Setup 6.7 (modern record layout) installer ------------
+if (Test-Path $ModernInnoInstaller) {
+    Write-Host "`n== inspect Inno Setup 6.7 installer =="
+    $r = Invoke-Cli @('--cli', 'inspect', $ModernInnoInstaller)
+    Check ($r.exit -eq 0) 'Inno 6.7 inspect exit code 0'
+    Check ($r.map['HANDLER'] -eq 'Inno Setup') 'Inno 6.7 handler recognized'
+    Check ($r.map['KIND'] -match 'extractable') ('Inno 6.7 installer is extractable: ' + $r.map['KIND'])
+    Check ($r.map['ELECTRON'] -eq '1') 'Inno 6.7 installer detected as Electron payload'
+    Check ($r.map['__raw'] -match 'data version 6\.7\.') 'Inno 6.7 data version parsed'
+    Check (-not [string]::IsNullOrWhiteSpace($r.map['APP_VERSION'])) ('Inno 6.7 app version: ' + $r.map['APP_VERSION'])
+} else {
+    Write-Host "`n(Inno Setup 6.7 installer not found, skipping: $ModernInnoInstaller)"
+}
+
 # --- inspect installed app exe ---------------------------------------------
 $appExe = 'D:\Common\CodeTools\DeepSeek Harness\DeepSeek Harness.exe'
 if (Test-Path $appExe) {
@@ -175,6 +190,22 @@ if ($Full -and (Test-Path $InnoInstaller)) {
               (Test-Path (Join-Path $outDir 'LICENSE.electron.txt'))
     Check $marker 'Inno: Electron payload extracted'
     Check ($r.map['__raw'] -match 'checksums verified') 'Inno: payload checksums verified'
+    Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- full Inno Setup 6.7 extraction (optional) -----------------------------
+if ($Full -and (Test-Path $ModernInnoInstaller)) {
+    Write-Host "`n== full Inno Setup 6.7 extraction =="
+    $outDir = Join-Path $work 'out-inno67'
+    $r = Invoke-Cli @('--cli', 'extract', $ModernInnoInstaller, '-o', $outDir, '--engine', 'dll')
+    Check ($r.exit -eq 0) 'Inno 6.7: extract exit code 0'
+    Check ($r.map['__raw'] -match 'Inno Setup 6\.7\.0:') 'Inno 6.7: modern data version parsed'
+    Check ($r.map['__raw'] -match 'checksums verified') 'Inno 6.7: payload checksums verified'
+    Check (Test-Path (Join-Path $outDir 'resources\app\package.json')) 'Inno 6.7: Electron payload extracted'
+    # A name that is a {code:...} script constant stays a literal without an
+    # install-directory hint; the upgrade path resolves it (see the README).
+    $scripted = @(Get-ChildItem $outDir -Recurse -File -Filter '*{code$*' -ErrorAction SilentlyContinue)
+    Check ($scripted.Count -ge 1) ('Inno 6.7: scripted name kept literal without a hint (' + $scripted.Count + ')')
     Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 

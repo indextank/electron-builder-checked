@@ -7,6 +7,7 @@
 #include <shlobj.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cctype>
 #include <map>
 #include <set>
@@ -20,6 +21,8 @@ const wchar_t* UpgradeStateToken(UpgradeState s) {
     case UpgradeState::Verifying: return L"verifying";
     case UpgradeState::Downloading: return L"downloading";
     case UpgradeState::Extracting: return L"extracting";
+    case UpgradeState::WaitingForClose: return L"waiting-for-close";
+    case UpgradeState::RunningUpdater: return L"running-updater";
     case UpgradeState::BackingUp: return L"backing-up";
     case UpgradeState::Applying: return L"applying";
     case UpgradeState::Succeeded: return L"succeeded";
@@ -34,6 +37,8 @@ const wchar_t* UpgradeStateText(UpgradeState s) {
     case UpgradeState::Verifying: return L"校验中";
     case UpgradeState::Downloading: return L"下载中";
     case UpgradeState::Extracting: return L"解包中";
+    case UpgradeState::WaitingForClose: return L"等待关闭软件";
+    case UpgradeState::RunningUpdater: return L"运行官方更新器";
     case UpgradeState::BackingUp: return L"备份中";
     case UpgradeState::Applying: return L"应用中";
     case UpgradeState::Succeeded: return L"升级完成";
@@ -44,8 +49,17 @@ const wchar_t* UpgradeStateText(UpgradeState s) {
 
 bool IsActiveUpgradeState(UpgradeState s) {
     return s == UpgradeState::Verifying || s == UpgradeState::Downloading ||
-           s == UpgradeState::Extracting || s == UpgradeState::BackingUp ||
-           s == UpgradeState::Applying;
+           s == UpgradeState::Extracting || s == UpgradeState::WaitingForClose ||
+           s == UpgradeState::BackingUp || s == UpgradeState::Applying ||
+           s == UpgradeState::RunningUpdater;
+}
+
+const wchar_t* UpgradeMechanismToken(UpgradeMechanism mechanism) {
+    switch (mechanism) {
+    case UpgradeMechanism::FileCopy: return L"file-copy";
+    case UpgradeMechanism::OfficialUpdater: return L"official-updater";
+    }
+    return L"file-copy";
 }
 
 const wchar_t* UpgradeButtonToken(UpgradeButton b) {
@@ -53,6 +67,7 @@ const wchar_t* UpgradeButtonToken(UpgradeButton b) {
     case UpgradeButton::Upgrade: return L"upgrade";
     case UpgradeButton::Progress: return L"progress";
     case UpgradeButton::Installing: return L"installing";
+    case UpgradeButton::Waiting: return L"waiting";
     case UpgradeButton::Retry: return L"retry";
     case UpgradeButton::Completed: return L"completed";
     case UpgradeButton::UpToDate: return L"up-to-date";
@@ -70,6 +85,7 @@ const wchar_t* UpgradeButtonText(UpgradeButton b) {
     case UpgradeButton::Upgrade: return L"升级";
     case UpgradeButton::Progress: return L"下载中";
     case UpgradeButton::Installing: return L"安装中";
+    case UpgradeButton::Waiting: return L"等待关闭";
     case UpgradeButton::Retry: return L"重试";
     case UpgradeButton::Completed: return L"升级完成";
     case UpgradeButton::UpToDate: return L"已是最新";
@@ -222,6 +238,8 @@ DetectionConfig BuildDefaultConfig() {
     AddUniquePath(cfg.defaultRoots, L"C:\\Program Files (x86)");
     AddUniquePath(cfg.defaultRoots, L"C:\\Program Files");
     AddUniquePath(cfg.defaultRoots, kPortableRoot);
+    AddUniquePath(cfg.defaultRoots, L"D:\\Common\\DevTools");
+    AddUniquePath(cfg.defaultRoots, L"D:\\Common");
     cfg.customRoots.clear();
     cfg.status = ConfigLoadStatus::Defaults;
 
@@ -239,6 +257,14 @@ DetectionConfig BuildDefaultConfig() {
     auto both = [&](const wchar_t* rel, const wchar_t* portableRel) {
         std::vector<std::wstring> paths = def(rel);
         if (portableRel && *portableRel) AddUniquePath(paths, portable(portableRel));
+        return paths;
+    };
+    // Installers whose assisted setup also offers "install for all users" land in
+    // Program Files; the per-user default (first entry) still wins when both exist.
+    auto allUsers = [&](const wchar_t* rel, const wchar_t* portableRel) {
+        std::vector<std::wstring> paths = both(rel, portableRel);
+        AddUniquePath(paths, std::wstring(L"C:\\Program Files\\") + rel);
+        AddUniquePath(paths, std::wstring(L"C:\\Program Files (x86)\\") + rel);
         return paths;
     };
 
@@ -283,14 +309,29 @@ DetectionConfig BuildDefaultConfig() {
         L"https://opencode.ai/update/api/latest/desktop/opencode/opencode-desktop-win-x64.exe"));
 
     {
+        // Hermes Desktop is a source checkout plus a locally built desktop app: the
+        // official Windows artifact is a small bootstrap installer (a Rust binary
+        // that downloads the checkout), not an installable payload.  Upgrading
+        // therefore delegates to the app's own updater (`hermes update`), which
+        // updates the checkout in place, rebuilds the desktop app and relaunches it.
+        // The updater must run inside the existing directory and is refused on the
+        // system drive so nothing is ever installed to C:.
         SoftwareConfigEntry e = MakeEntry(
             L"hermes", L"Hermes Desktop",
             { L"D:\\Hermes Desktop\\hermes-agent\\apps\\desktop\\release\\win-unpacked\\Hermes.exe" },
             VersionSourceKind::GitHubLatest,
-            L"https://github.com/NousResearch/hermes-agent/releases/latest",
-            L"https://hermes-assets.nousresearch.com/Hermes-Setup.exe?build=ed1afb082eb3");
+            L"https://github.com/NousResearch/hermes-agent/releases/latest", L"");
         e.tagPrefix = L"v";
-        e.note = L"Hermes 最新版本取 GitHub hermes-agent releases/latest；下载地址为官方 Hermes-Setup.exe。";
+        e.mechanism = UpgradeMechanism::OfficialUpdater;
+        // win-unpacked is five levels below the install root (…\hermes-agent\apps\desktop\release\win-unpacked).
+        e.updaterPath = L"..\\..\\..\\..\\..\\bin\\hermes.exe";
+        e.updaterArgs = L"update";
+        e.updaterHomeEnv = L"HERMES_HOME";
+        e.updaterTimeoutSeconds = 3600;
+        e.requireNonSystemDrive = true;
+        e.note = L"Hermes Desktop 用自带更新器升级（bin\\hermes.exe update，工作目录固定为现有安装目录，"
+                 L"拒绝系统盘安装）：就地更新源码 checkout 并重建桌面端，耗时数分钟，需要 git/python 环境；"
+                 L"最新版本取 GitHub hermes-agent releases/latest。";
         cfg.software.push_back(e);
     }
 
@@ -390,6 +431,123 @@ DetectionConfig BuildDefaultConfig() {
             L"https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe");
         e.jsonVersionField = L"version";
         e.note = L"DeepSeek Harness 最新版本来自官方更新源 nightly.yml（version 字段），下载地址为 dsh-latest。";
+        cfg.software.push_back(e);
+    }
+
+    {
+        // MoonBeam (yelle233/MoonBeam): Electron study reader distributed through
+        // GitHub releases.  Tags are vX.Y.Z and the Windows x64 asset is
+        // MoonBeam-<version>-windows-x64.exe; the app exe inside is MoonBeam.exe.
+        // The installer is per-user (%LOCALAPPDATA%\Programs\MoonBeam) and the app is
+        // also kept in D:\Common\MoonBeam on this host.
+        SoftwareConfigEntry e = MakeEntry(
+            L"moonbeam", L"MoonBeam",
+            both(L"MoonBeam\\MoonBeam.exe", L"MoonBeam\\MoonBeam.exe"),
+            VersionSourceKind::GitHubLatest,
+            L"https://github.com/yelle233/MoonBeam/releases/latest", L"");
+        AddUniquePath(e.exePaths, L"D:\\Common\\MoonBeam\\MoonBeam.exe");
+        e.tagPrefix = L"v";
+        e.assetTemplate = L"MoonBeam-{version}-windows-x64.exe";
+        e.note = L"MoonBeam 最新版本取自 GitHub yelle233/MoonBeam releases/latest，"
+                 L"下载为官方 NSIS 安装包 MoonBeam-<版本>-windows-x64.exe。";
+        cfg.software.push_back(e);
+    }
+
+    {
+        // Netcatty (binaricat/Netcatty): SSH/SFTP terminal, electron-builder NSIS.
+        // Tags are vX.Y.Z and the Windows x64 installer asset is
+        // Netcatty-<version>-win-x64.exe; the app exe inside is Netcatty.exe.
+        SoftwareConfigEntry e = MakeEntry(
+            L"netcatty", L"Netcatty",
+            allUsers(L"Netcatty\\Netcatty.exe", L"Netcatty\\Netcatty.exe"),
+            VersionSourceKind::GitHubLatest,
+            L"https://github.com/binaricat/Netcatty/releases/latest", L"");
+        e.tagPrefix = L"v";
+        e.assetTemplate = L"Netcatty-{version}-win-x64.exe";
+        e.note = L"Netcatty 最新版本取自 GitHub binaricat/Netcatty releases/latest，"
+                 L"下载为官方 NSIS 安装包 Netcatty-<版本>-win-x64.exe。";
+        cfg.software.push_back(e);
+    }
+
+    {
+        // Another Redis Desktop Manager (qishibo): Electron + electron-builder NSIS.
+        // Tags are vX.Y.Z; the installer artifact uses '-' separators
+        // (Another-Redis-Desktop-Manager-win-<version>-x64.exe) while the installed
+        // directory and exe keep the product name with spaces.
+        SoftwareConfigEntry e = MakeEntry(
+            L"ardm", L"Another Redis Desktop Manager",
+            allUsers(L"Another Redis Desktop Manager\\Another Redis Desktop Manager.exe",
+                     L"Another Redis Desktop Manager\\Another Redis Desktop Manager.exe"),
+            VersionSourceKind::GitHubLatest,
+            L"https://github.com/qishibo/AnotherRedisDesktopManager/releases/latest", L"");
+        e.tagPrefix = L"v";
+        e.assetTemplate = L"Another-Redis-Desktop-Manager-win-{version}-x64.exe";
+        e.note = L"Another Redis Desktop Manager 最新版本取自 GitHub qishibo/AnotherRedisDesktopManager "
+                 L"releases/latest，下载为官方 NSIS x64 安装包"
+                 L"（安装包文件名用 '-' 连接，安装目录与 EXE 用空格分隔的产品名）。";
+        cfg.software.push_back(e);
+    }
+
+    {
+        // Clash Party (mihomo-party): Electron + electron-builder NSIS.  Tags are
+        // vX.Y.Z and the Windows x64 installer asset is
+        // clash-party-windows-<version>-x64-setup.exe.
+        SoftwareConfigEntry e = MakeEntry(
+            L"clashparty", L"Clash Party",
+            both(L"Clash Party\\Clash Party.exe", L"Clash Party\\Clash Party.exe"),
+            VersionSourceKind::GitHubLatest,
+            L"https://github.com/mihomo-party-org/clash-party/releases/latest", L"");
+        e.tagPrefix = L"v";
+        e.assetTemplate = L"clash-party-windows-{version}-x64-setup.exe";
+        e.note = L"Clash Party 最新版本取自 GitHub mihomo-party-org/clash-party releases/latest，"
+                 L"下载为官方 NSIS 安装包 clash-party-windows-<版本>-x64-setup.exe。";
+        cfg.software.push_back(e);
+    }
+
+    {
+        // Xiaomi MiMo: the official manifest.json lists the current build of every
+        // platform (version plus the versioned setup URL for win-x64).
+        SoftwareConfigEntry e = MakeEntry(
+            L"mimo", L"Xiaomi MiMo",
+            both(L"Xiaomi MiMo\\Xiaomi MiMo.exe", L"Xiaomi MiMo\\Xiaomi MiMo.exe"),
+            VersionSourceKind::JsonApi,
+            L"https://mimocode-cdn.xiaomimimo.com/mimocode/mimodesktop/manifest.json",
+            L"https://mimocode-cdn.xiaomimimo.com/mimocode/mimodesktop/XiaomiMiMo-latest-x64-setup.exe");
+        e.jsonVersionField = L"platforms.win-x64.version";
+        e.jsonUrlField = L"platforms.win-x64.url";
+        e.note = L"Xiaomi MiMo 最新版本/安装包地址来自官方 manifest.json"
+                 L"（platforms.win-x64.version / platforms.win-x64.url），"
+                 L"清单缺失时回退到 XiaomiMiMo-latest-x64-setup.exe。";
+        cfg.software.push_back(e);
+    }
+
+    {
+        // imFile (imfile-desktop): Motrix-based downloader, electron-builder NSIS.
+        // Tags are vX.Y.Z; the Windows x64 installer asset is imFile-Setup-<version>-x64.exe.
+        SoftwareConfigEntry e = MakeEntry(
+            L"imfile", L"ImFile",
+            both(L"imFile\\imFile.exe", L"imFile\\imFile.exe"),
+            VersionSourceKind::GitHubLatest,
+            L"https://github.com/imfile-io/imfile-desktop/releases/latest", L"");
+        e.tagPrefix = L"v";
+        e.assetTemplate = L"imFile-Setup-{version}-x64.exe";
+        e.note = L"ImFile（imfile-desktop）最新版本取自 GitHub imfile-io/imfile-desktop "
+                 L"releases/latest，下载为官方 NSIS 安装包 imFile-Setup-<版本>-x64.exe。";
+        cfg.software.push_back(e);
+    }
+
+    {
+        // Koodo Reader: Electron e-book reader with an electron-builder NSIS setup.
+        // Tags are vX.Y.Z; the Windows x64 installer asset is Koodo-Reader-<version>-x64.exe.
+        SoftwareConfigEntry e = MakeEntry(
+            L"koodo", L"Koodo Reader",
+            both(L"Koodo Reader\\Koodo Reader.exe", L"Koodo Reader\\Koodo Reader.exe"),
+            VersionSourceKind::GitHubLatest,
+            L"https://github.com/koodo-reader/koodo-reader/releases/latest", L"");
+        e.tagPrefix = L"v";
+        e.assetTemplate = L"Koodo-Reader-{version}-x64.exe";
+        e.note = L"Koodo Reader 最新版本取自 GitHub koodo-reader/koodo-reader releases/latest，"
+                 L"下载为官方 NSIS 安装包 Koodo-Reader-<版本>-x64.exe。";
         cfg.software.push_back(e);
     }
 
@@ -647,6 +805,10 @@ bool LoadDetectionConfig(const std::wstring& path, DetectionConfig& config, cons
             }
         }
         if (const std::wstring* v = detect->Get(L"discover")) config.discover = ParseBool(*v, true);
+        if (const std::wstring* v = detect->Get(L"recursive"))
+            config.recursiveCustomRoots = ParseBool(*v, false);
+        else if (const std::wstring* r = detect->Get(L"recursiveRoots"))
+            config.recursiveCustomRoots = ParseBool(*r, false);
         if (const std::wstring* v = detect->Get(L"catalog"))
             config.includeBuiltinCatalog = ParseBool(*v, true);
         if (const std::wstring* extra = detect->Get(L"customRoots")) {
@@ -704,6 +866,28 @@ bool LoadDetectionConfig(const std::wstring& path, DetectionConfig& config, cons
         if (const std::wstring* v = section.Get(L"tagPrefix")) entry.tagPrefix = *v;
         if (const std::wstring* v = section.Get(L"assetTemplate")) entry.assetTemplate = *v;
         if (const std::wstring* v = section.Get(L"note")) entry.note = *v;
+        if (const std::wstring* v = section.Get(L"mechanism")) {
+            std::wstring value = *v;
+            for (auto& c : value) c = (wchar_t)towlower(c);
+            value = Trim(value);
+            if (value == L"official-updater" || value == L"official" || value == L"updater") {
+                entry.mechanism = UpgradeMechanism::OfficialUpdater;
+            } else if (value == L"file-copy" || value == L"download" || value.empty()) {
+                entry.mechanism = UpgradeMechanism::FileCopy;
+            } else {
+                if (!warnings.empty()) warnings += L"；";
+                warnings += L"软件 " + id + L" 的 mechanism 取值非法: " + *v;
+            }
+        }
+        if (const std::wstring* v = section.Get(L"updaterPath")) entry.updaterPath = ExpandEnv(*v);
+        if (const std::wstring* v = section.Get(L"updaterArgs")) entry.updaterArgs = *v;
+        if (const std::wstring* v = section.Get(L"updaterHomeEnv")) entry.updaterHomeEnv = *v;
+        if (const std::wstring* v = section.Get(L"updaterTimeoutSeconds")) {
+            int seconds = _wtoi(v->c_str());
+            if (seconds > 0) entry.updaterTimeoutSeconds = seconds;
+        }
+        if (const std::wstring* v = section.Get(L"requireNonSystemDrive"))
+            entry.requireNonSystemDrive = ParseBool(*v, entry.requireNonSystemDrive);
 
         if (entry.exePaths.empty()) {
             if (base) {
@@ -946,6 +1130,21 @@ bool LooksLikeElectronPayload(const std::wstring& dir) {
            FileExists(JoinPath(dir, L"LICENSE.electron.txt"));
 }
 
+// A real Electron installation always ships the Chromium runtime next to the exe
+// (resources.pak / chrome_*.pak / locales).  A folder that only kept the exe and
+// app.asar is the leftover of moving/updating the app while it was running: it
+// cannot start, so it must not be reported as an installed application (it would
+// show up as a second, "unknown source" row for the same app).
+bool LooksLikeIncompleteElectronInstall(const std::wstring& dir) {
+    if (dir.empty()) return false;
+    if (!FileExists(JoinPath(dir, L"resources\\app.asar"))) return false;  // not Electron
+    if (FileExists(JoinPath(dir, L"resources.pak"))) return false;
+    if (FileExists(JoinPath(dir, L"chrome_100_percent.pak"))) return false;
+    if (FileExists(JoinPath(dir, L"chrome_200_percent.pak"))) return false;
+    if (DirExists(JoinPath(dir, L"locales"))) return false;
+    return true;
+}
+
 static bool VersionHasNonZeroDigit(const std::wstring& version) {
     for (wchar_t c : version) {
         if (c >= L'1' && c <= L'9') return true;
@@ -1116,14 +1315,25 @@ std::wstring DetectCurrentVersion(const std::wstring& installDir, const std::wst
     // 2) The executable's version resource: ProductVersion carries the product
     //    version for these installers (CodeBuddy 4.12.4 vs base 1.106.1), while a
     //    FileVersion with a pre-release suffix ("0.2.2-rc.5") is more precise.
-    std::wstring fileVersion = ExeVersionStringField(exePath, L"FileVersion");
-    std::wstring exeProductVersion = ExeVersionStringField(exePath, L"ProductVersion");
-    if (fileVersion.find(L'-') != std::wstring::npos && VersionHasNonZeroDigit(fileVersion) &&
-        !IsPlaceholderVersion(fileVersion))
-        return fileVersion;
-    if (IsVersionText(exeProductVersion) && !IsPlaceholderVersion(exeProductVersion))
-        return exeProductVersion;
-    if (IsVersionText(fileVersion) && !IsPlaceholderVersion(fileVersion)) return fileVersion;
+    //    An Electron binary that kept its original resource (FileDescription
+    //    "Electron" / OriginalFilename "electron.exe") was never stamped with the
+    //    product version and reports the bundled Electron version instead
+    //    (MoonBeam: 35.7.5), so its metadata is read from the app package.json.
+    const std::wstring exeDescription = ExeVersionStringField(exePath, L"FileDescription");
+    const std::wstring exeOriginalName = ExeVersionStringField(exePath, L"OriginalFilename");
+    const bool untouchedElectronBinary =
+        _wcsicmp(exeDescription.c_str(), L"Electron") == 0 ||
+        _wcsicmp(exeOriginalName.c_str(), L"electron.exe") == 0;
+    if (!untouchedElectronBinary) {
+        std::wstring fileVersion = ExeVersionStringField(exePath, L"FileVersion");
+        std::wstring exeProductVersion = ExeVersionStringField(exePath, L"ProductVersion");
+        if (fileVersion.find(L'-') != std::wstring::npos && VersionHasNonZeroDigit(fileVersion) &&
+            !IsPlaceholderVersion(fileVersion))
+            return fileVersion;
+        if (IsVersionText(exeProductVersion) && !IsPlaceholderVersion(exeProductVersion))
+            return exeProductVersion;
+        if (IsVersionText(fileVersion) && !IsPlaceholderVersion(fileVersion)) return fileVersion;
+    }
 
     // 2b) Hermes Desktop (and similar stamp-based apps): the exe has no version
     //     resource and package.json is not packaged, but install-stamp.json records
@@ -1154,9 +1364,11 @@ UpgradeButton DeriveUpgradeButton(const SoftwareRow& row, bool includeIgnored) {
     case UpgradeState::Failed: return UpgradeButton::Retry;
     case UpgradeState::Verifying:
     case UpgradeState::Downloading: return UpgradeButton::Progress;
-    case UpgradeState::Extracting:
+    case UpgradeState::Extracting: return UpgradeButton::Installing;
+    case UpgradeState::WaitingForClose: return UpgradeButton::Waiting;
     case UpgradeState::BackingUp:
-    case UpgradeState::Applying: return UpgradeButton::Installing;
+    case UpgradeState::Applying:
+    case UpgradeState::RunningUpdater: return UpgradeButton::Installing;
     case UpgradeState::Idle: break;
     }
     if (!row.canUpgrade) return UpgradeButton::Unavailable;
