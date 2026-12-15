@@ -326,7 +326,12 @@ DetectionConfig BuildDefaultConfig() {
         // win-unpacked is five levels below the install root (…\hermes-agent\apps\desktop\release\win-unpacked).
         e.updaterPath = L"..\\..\\..\\..\\..\\bin\\hermes.exe";
         e.updaterArgs = L"update";
-        e.updaterHomeEnv = L"HERMES_HOME";
+        // Deliberately no updaterHomeEnv: HERMES_HOME is Hermes' *per-user data root*
+        // (%LOCALAPPDATA%\hermes, where it keeps pm runtimes and sessions), not the install
+        // directory.  Pointing it at win-unpacked made the launcher build a second isolated
+        // Python runtime inside the app directory and answer "the checkout's updates belong
+        // to D:\Hermes Desktop" instead of updating it; left alone, bin\hermes.exe locates
+        // the checkout from its own path and updates it in place.
         e.updaterTimeoutSeconds = 3600;
         e.requireNonSystemDrive = true;
         e.note = L"Hermes Desktop 用自带更新器升级（bin\\hermes.exe update，工作目录固定为现有安装目录，"
@@ -821,6 +826,54 @@ bool LoadDetectionConfig(const std::wstring& path, DetectionConfig& config, cons
                     warnings += L"自定义检测路径不存在: " + value;
                 }
             }
+        }
+    }
+
+    if (const IniSection* proxy = doc.Find(L"proxy")) {
+        std::wstring modeText = L"system";
+        if (const std::wstring* v = proxy->Get(L"mode")) modeText = *v;
+        std::wstring mode = Trim(modeText);
+        for (auto& c : mode) c = (wchar_t)towlower(c);
+        if (mode == L"system" || mode == L"auto" || mode == L"default") {
+            config.proxy = HttpProxyConfig();
+            config.proxyConfigured = false;
+        } else if (mode == L"http" || mode == L"socks5" || mode == L"socks5h" || mode == L"socks") {
+            std::wstring host;
+            if (const std::wstring* v = proxy->Get(L"host")) host = Trim(ExpandEnv(*v));
+            std::wstring portText;
+            if (const std::wstring* v = proxy->Get(L"port")) portText = Trim(*v);
+            std::wstring endpoint = host;
+            if (!host.empty() && host.front() == L'[' && host.back() == L']') {
+                // already bracketed IPv6
+            } else if (host.find(L':') != std::wstring::npos) {
+                endpoint = L"[" + host + L"]";
+            }
+            const std::wstring scheme = (mode == L"http") ? L"http" : L"socks5";
+            std::wstring spec = scheme + L"://" + endpoint;
+            if (!portText.empty()) spec += L":" + portText;
+            HttpProxyConfig parsed;
+            std::wstring err;
+            if (HttpParseProxySpec(spec, parsed, err)) {
+                const std::wstring* userValue = proxy->Get(L"username");
+                const std::wstring* passValue = proxy->Get(L"password");
+                if (userValue || passValue) {
+                    parsed.username = userValue ? Trim(ExpandEnv(*userValue)) : L"";
+                    parsed.password = passValue ? ExpandEnv(*passValue) : L"";
+                }
+                if (!HttpValidateProxyConfig(parsed, err)) {
+                    if (!warnings.empty()) warnings += L"；";
+                    warnings += L"[proxy] 配置无效（" + err + L"），已回退到系统代理";
+                } else {
+                    config.proxy = parsed;
+                    config.proxyConfigured = true;
+                }
+            } else {
+                if (!warnings.empty()) warnings += L"；";
+                warnings += L"[proxy] 配置无效（" + err + L"），已回退到系统代理";
+            }
+        } else {
+            if (!warnings.empty()) warnings += L"；";
+            warnings += L"[proxy] mode 取值非法: " + modeText + L"，已回退到系统代理";
         }
     }
 

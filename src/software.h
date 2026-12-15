@@ -5,6 +5,7 @@
 #include <functional>
 #include <cstdint>
 #include "util.h"
+#include "http.h"
 #include "sevenzip.h"
 #include "cli7za.h"
 
@@ -133,6 +134,8 @@ struct DetectionConfig {
     bool discover = true;                      // 扫描根目录发现未列入目录的 Electron 软件
     bool includeBuiltinCatalog = true;         // 合并内置软件目录（catalog=0 时仅用 --config 条目）
     int schemaVersion = 0;                     // 可选配置结构版本（旧版文件自动迁移）
+    HttpProxyConfig proxy;                     // [proxy] 手动代理（未配置时为系统代理）
+    bool proxyConfigured = false;              // true = 配置文件显式指定手动代理
     std::vector<SoftwareConfigEntry> software;
     std::wstring configPath;                   // 显式 --config 路径；空 = 内置配置（exe 内）
     ConfigLoadStatus status = ConfigLoadStatus::Defaults;

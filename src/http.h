@@ -3,6 +3,8 @@
 #include <string>
 #include <functional>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Minimal HTTP client (WinHTTP, no third-party dependency).
@@ -63,3 +65,52 @@ bool HttpUrlLooksUsable(const std::wstring& url);              // http(s):// or 
 // retry (408, 429, 5xx) must not be treated like a permanently broken feed.
 bool HttpErrorIsTransient(DWORD errorCode);
 bool HttpStatusIsTransient(DWORD status);
+
+// ---------------------------------------------------------------------------
+// Proxy configuration (process-wide, shared by every HTTP entry point above).
+//
+// The default is the Windows system proxy (WinHTTP AUTOMATIC_PROXY: static
+// proxy, PAC or WPAD).  Callers resolve the priority (explicit user setting >
+// system proxy) and install the effective configuration once through
+// HttpSetProxyConfig(); detection, version feeds, redirect probes and installer
+// downloads all read that single configuration, so no network path is left
+// behind.
+//
+// SOCKS5 is not supported by WinHTTP itself.  Http mode uses WinHTTP's named
+// proxy directly; Socks5 mode starts a tiny in-process loopback HTTP proxy that
+// tunnels each connection through the SOCKS5 server (Winsock, no third-party
+// dependency), so WinHTTP still owns TLS and HTTP semantics.
+// ---------------------------------------------------------------------------
+enum class HttpProxyMode {
+    System,   // Windows system proxy (static / PAC / WPAD)
+    Http,     // explicit HTTP proxy (HTTPS tunnels via CONNECT)
+    Socks5,   // explicit SOCKS5 proxy (no-auth or RFC 1929 username/password)
+};
+
+struct HttpProxyConfig {
+    HttpProxyMode mode = HttpProxyMode::System;
+    std::wstring host;          // without brackets for IPv6
+    unsigned short port = 0;
+    std::wstring username;      // optional proxy credentials (both empty = no auth)
+    std::wstring password;
+};
+
+// Parses "system", "http://[user:pass@]host[:port]" or
+// "socks5://[user:pass@]host[:port]" (socks5h:// and socks:// are accepted as
+// aliases).  Credentials in the URL may be percent-encoded.  On failure fills
+// `error` (Chinese).
+bool HttpParseProxySpec(const std::wstring& text, HttpProxyConfig& config,
+                        std::wstring& error);
+bool HttpValidateProxyConfig(const HttpProxyConfig& config, std::wstring& error);
+const wchar_t* HttpProxyModeToken(HttpProxyMode mode);
+std::wstring HttpProxyEndpoint(const HttpProxyConfig& config);   // host:port, empty for system
+std::wstring HttpProxyDescribe(const HttpProxyConfig& config);
+
+// Process-wide effective proxy used by every HTTP call.  Default: System.
+void HttpSetProxyConfig(const HttpProxyConfig& config);
+HttpProxyConfig HttpGetProxyConfig();
+
+// Environment variables to inject into child processes (official updaters) so
+// they use the same explicit proxy.  System mode returns an empty list: the
+// child inherits the host environment and its own system-proxy support.
+std::vector<std::pair<std::wstring, std::wstring>> HttpProxyEnvVars(const HttpProxyConfig& config);

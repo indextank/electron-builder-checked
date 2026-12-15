@@ -75,6 +75,8 @@ struct Options {
     std::wstring secondId;     // optional second software id for concurrency checks
     std::wstring configPath;   // optional read-only INI (never created)
     std::wstring installer;    // resume from an already downloaded installer
+    std::wstring proxySpec;    // explicit proxy: system | http://[user:pass@]host:port | socks5://...
+    bool proxySpecified = false;
     int waitForCloseSeconds = 0;
     bool offline = false;
     bool noBackup = false;
@@ -90,6 +92,14 @@ bool ParseOptions(int argc, wchar_t** argv, Options& opt) {
         else if (a == L"--concurrency-check") opt.concurrencyCheck = true;
         else if (a == L"--second" && i + 1 < argc) opt.secondId = argv[++i];
         else if (a == L"--installer" && i + 1 < argc) opt.installer = argv[++i];
+        else if (a == L"--proxy") {
+            if (i + 1 >= argc) {
+                CliOut(L"ERROR=missing value for --proxy");
+                return false;
+            }
+            opt.proxySpec = argv[++i];
+            opt.proxySpecified = true;
+        }
         else if (a == L"--wait-for-close" && i + 1 < argc) {
             int seconds = _wtoi(argv[++i]);
             opt.waitForCloseSeconds = seconds > 0 ? seconds : 0;
@@ -179,6 +189,39 @@ bool DetectForCli(const DetectionConfig& cfg, bool includeIgnored, bool resolveL
     return true;
 }
 
+struct EffectiveProxy {
+    HttpProxyConfig config;
+    const wchar_t* source = L"system";
+};
+
+EffectiveProxy ResolveCliProxy(const DetectionConfig& cfg, bool cliProxySet,
+                               const HttpProxyConfig& cliProxy) {
+    EffectiveProxy effective;
+    if (cliProxySet) {
+        effective.config = cliProxy;
+        effective.source = L"cli";
+    } else if (cfg.proxyConfigured) {
+        effective.config = cfg.proxy;
+        effective.source = L"config";
+    }
+    return effective;
+}
+
+void ApplyCliProxy(const EffectiveProxy& effective, const LogFn& log) {
+    HttpSetProxyConfig(effective.config);
+    if (!log) return;
+    std::wstring sourceText = L"（默认）";
+    if (_wcsicmp(effective.source, L"cli") == 0) sourceText = L"（命令行 --proxy）";
+    else if (_wcsicmp(effective.source, L"config") == 0) sourceText = L"（配置文件 [proxy]）";
+    log(L"网络代理: " + HttpProxyDescribe(effective.config) + sourceText);
+}
+
+void PrintProxyFields(const EffectiveProxy& effective) {
+    Out(L"PROXY_MODE", HttpProxyModeToken(effective.config.mode));
+    Out(L"PROXY_SERVER", HttpProxyEndpoint(effective.config));
+    Out(L"PROXY_SOURCE", effective.source);
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -187,8 +230,9 @@ bool DetectForCli(const DetectionConfig& cfg, bool includeIgnored, bool resolveL
 int RunSoftwareCliCommand(int argc, wchar_t** argv) {
     if (argc < 4) {
         CliOut(L"software <list|upgrade> [options]");
-        CliOut(L"  list [--config <ini>] [--offline]");
+        CliOut(L"  list [--config <ini>] [--offline] [--proxy system|http://[user:pass@]host:port|socks5://[user:pass@]host:port]");
         CliOut(L"  upgrade <id> [--config <ini>] [--no-backup] [--concurrency-check] [--second <id>] [--offline]");
+        CliOut(L"           [--proxy system|http://[user:pass@]host:port|socks5://[user:pass@]host:port]");
         CliOut(L"           [--installer <exe>]      reuse an already downloaded installer (retry without download)");
         CliOut(L"           [--wait-for-close <sec>] wait for the running app to exit, then continue installing");
         CliOut(L"");
@@ -201,6 +245,17 @@ int RunSoftwareCliCommand(int argc, wchar_t** argv) {
     Options opt;
     opt.sub = argv[3];
     if (!ParseOptions(argc, argv, opt)) return 2;
+    HttpProxyConfig cliProxy;
+    bool cliProxySet = false;
+    if (opt.proxySpecified) {
+        std::wstring proxyError;
+        if (!HttpParseProxySpec(opt.proxySpec, cliProxy, proxyError)) {
+            CliOut(L"OK=0");
+            Out(L"ERROR", L"--proxy 无效: " + proxyError);
+            return 2;
+        }
+        cliProxySet = true;
+    }
 
     LogBuffer logBuffer;
     LogFn log = logBuffer.Fn();
@@ -208,10 +263,13 @@ int RunSoftwareCliCommand(int argc, wchar_t** argv) {
     if (opt.sub == L"list" || opt.sub == L"detect") {
         DetectionConfig cfg;
         LoadDetectionConfig(opt.configPath, cfg, log);
+        EffectiveProxy effectiveProxy = ResolveCliProxy(cfg, cliProxySet, cliProxy);
+        ApplyCliProxy(effectiveProxy, log);
         DetectionSnapshot snap;
         DetectForCli(cfg, false, !opt.offline, snap, log);
         CliOut(L"OK=1");
         Out(L"COMMAND", L"list");
+        PrintProxyFields(effectiveProxy);
         PrintSnapshot(snap, false);
         logBuffer.Flush();
         return 0;
@@ -225,6 +283,8 @@ int RunSoftwareCliCommand(int argc, wchar_t** argv) {
         }
         DetectionConfig cfg;
         LoadDetectionConfig(opt.configPath, cfg, log);
+        EffectiveProxy effectiveProxy = ResolveCliProxy(cfg, cliProxySet, cliProxy);
+        ApplyCliProxy(effectiveProxy, log);
         DetectionSnapshot snap;
         DetectForCli(cfg, false, false, snap, log);   // local scan only; feed resolved during upgrade
         const SoftwareRow* found = nullptr;
@@ -381,6 +441,7 @@ int RunSoftwareCliCommand(int argc, wchar_t** argv) {
         Out(L"WAITING_FOR_CLOSE", result.waitingForClose ? 1 : 0);
         Out(L"INSTALLER_KEPT", result.installerKept ? 1 : 0);
         Out(L"DOWNLOAD_URL", result.downloadUrl);
+        PrintProxyFields(effectiveProxy);
         Out(L"MECHANISM", UpgradeMechanismToken(entry->mechanism));
         Out(L"UPDATER_EXE", result.updaterExe);
         Out(L"UPDATER_EXIT", result.updaterExitCode);

@@ -12,31 +12,50 @@
 //   * Redirects: WinHTTP is asked to follow them (HttpGetText,
 //     HttpDownloadFile) or explicitly not to (HttpProbeRedirect), so the
 //     Location header of the very first response stays readable.
-//   * Proxy: sessions use WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, i.e. the proxy
-//     the current user configured in Windows (static proxy, PAC or WPAD).
-//     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY only applies the machine-wide WinHTTP
-//     setting, which is "direct access" unless an administrator changed it, so
-//     it silently ignores the system proxy.
+//   * Proxy: the effective proxy is a single process-wide setting shared by
+//     every entry point (default: WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, i.e. the
+//     proxy the current user configured in Windows: static proxy, PAC or WPAD).
+//     An explicit HTTP proxy uses WinHTTP's named proxy.  WinHTTP has no SOCKS
+//     support, so an explicit SOCKS5 proxy is reached through a small in-process
+//     loopback HTTP proxy that tunnels connections over Winsock; TLS and HTTP
+//     still run inside WinHTTP end to end.
 //   * A missing Content-Length (chunked) is reported as total 0 and the stream
 //     is consumed until WinHttpReadData returns 0 bytes.
 //   * No exception ever crosses the public API: allocation failures and
 //     throwing callbacks are converted into a Chinese error string.
-//   * No global mutable state; each call is self-contained.
+//   * Apart from the single mutex-protected proxy configuration, no global
+//     mutable state is shared between calls.
 // ---------------------------------------------------------------------------
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "http.h"
 
 #include <winhttp.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <cwchar>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Windows system component; linking it here keeps the build script free of
 // extra libraries (it is idempotent when the caller adds winhttp.lib as well).
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "ws2_32.lib")
 
 namespace {
 
@@ -46,6 +65,10 @@ constexpr size_t kIoChunk = 64u * 1024u;                        // read/write wi
 constexpr uint64_t kMaxTextBytes = 64ull * 1024ull * 1024ull;   // text response cap
 constexpr DWORD kMaxHeaderBytes = 1024u * 1024u;                // header value cap
 const wchar_t kUserAgent[] = L"electron-builder-checked/1.0 (WinHTTP)";
+
+// Process-wide effective proxy (read by every HTTP request; default = system).
+std::mutex g_proxyMutex;
+HttpProxyConfig g_proxyConfig;
 
 // ---------------------------------------------------------------- text utils
 
@@ -146,6 +169,59 @@ std::wstring PercentDecodeToWide(const std::wstring& text) {
         }
     }
     return U82W(decoded);
+}
+
+std::string Base64Encode(const std::string& bytes) {
+    static const char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((bytes.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= bytes.size()) {
+        const unsigned v = (static_cast<unsigned char>(bytes[i]) << 16) |
+                           (static_cast<unsigned char>(bytes[i + 1]) << 8) |
+                           static_cast<unsigned char>(bytes[i + 2]);
+        out.push_back(kAlphabet[(v >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 6) & 0x3F]);
+        out.push_back(kAlphabet[v & 0x3F]);
+        i += 3;
+    }
+    const size_t remain = bytes.size() - i;
+    if (remain == 1) {
+        const unsigned v = static_cast<unsigned char>(bytes[i]) << 16;
+        out.push_back(kAlphabet[(v >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3F]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (remain == 2) {
+        const unsigned v = (static_cast<unsigned char>(bytes[i]) << 16) |
+                           (static_cast<unsigned char>(bytes[i + 1]) << 8);
+        out.push_back(kAlphabet[(v >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 6) & 0x3F]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+std::wstring PercentEncodeUserInfo(const std::wstring& text) {
+    const std::string utf8 = W2U8(text);
+    static const wchar_t kHex[] = L"0123456789ABCDEF";
+    std::wstring out;
+    for (unsigned char c : utf8) {
+        const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+                                c == '_' || c == '~';
+        if (unreserved) {
+            out.push_back(static_cast<wchar_t>(c));
+        } else {
+            out.push_back(L'%');
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------- path utils
@@ -381,6 +457,501 @@ bool IsDrivePath(const std::wstring& path) {
     return path.size() >= 2 && IsDriveLetter(path[0]) && path[1] == L':';
 }
 
+// ------------------------------------------------------- SOCKS5 loopback bridge
+//
+// WinHTTP supports HTTP proxies (and CONNECT tunnelling) natively, but has no
+// SOCKS support at all.  To keep a single HTTP stack for every feature (TLS,
+// redirects, Content-Length, timeouts, progress) while supporting SOCKS5, this
+// bridge listens on 127.0.0.1 and speaks ordinary HTTP proxy protocol to
+// WinHTTP, then relays every connection through the user's SOCKS5 server using
+// Winsock (UDP ASSOCIATE is not needed for HTTP/HTTPS).  No third-party
+// dependency is introduced.
+
+bool SendAll(SOCKET socket, const char* data, size_t size) {
+    size_t sent = 0;
+    while (sent < size) {
+        const int chunk = ::send(socket, data + sent,
+                                 static_cast<int>(std::min<size_t>(size - sent, 1 << 20)), 0);
+        if (chunk <= 0) return false;
+        sent += static_cast<size_t>(chunk);
+    }
+    return true;
+}
+
+bool RecvExact(SOCKET socket, char* data, size_t size) {
+    size_t got = 0;
+    while (got < size) {
+        const int chunk = ::recv(socket, data + got, static_cast<int>(size - got), 0);
+        if (chunk <= 0) return false;
+        got += static_cast<size_t>(chunk);
+    }
+    return true;
+}
+
+SOCKET ConnectTcp(const std::string& host, unsigned short port, int& wsaError) {
+    wsaError = 0;
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    const std::string portText = std::to_string(static_cast<unsigned>(port));
+    addrinfo* results = nullptr;
+    const int rc = ::getaddrinfo(host.c_str(), portText.c_str(), &hints, &results);
+    if (rc != 0) {
+        wsaError = WSAHOST_NOT_FOUND;
+        return INVALID_SOCKET;
+    }
+    SOCKET connected = INVALID_SOCKET;
+    for (addrinfo* ai = results; ai != nullptr; ai = ai->ai_next) {
+        SOCKET candidate = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (candidate == INVALID_SOCKET) {
+            wsaError = ::WSAGetLastError();
+            continue;
+        }
+        if (::connect(candidate, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0) {
+            connected = candidate;
+            break;
+        }
+        wsaError = ::WSAGetLastError();
+        ::closesocket(candidate);
+    }
+    ::freeaddrinfo(results);
+    return connected;
+}
+
+struct SocksClientConnection {
+    SOCKET socket = INVALID_SOCKET;
+    std::mutex mutex;
+    std::thread worker;
+};
+
+class Socks5Bridge {
+public:
+    Socks5Bridge(std::wstring proxyHost, unsigned short proxyPort,
+                 const std::wstring& username, const std::wstring& password)
+        : proxyHostA_(W2U8(proxyHost)), proxyPort_(proxyPort),
+          usernameA_(W2U8(username)), passwordA_(W2U8(password)) {}
+
+    ~Socks5Bridge() { Stop(); }
+
+    Socks5Bridge(const Socks5Bridge&) = delete;
+    Socks5Bridge& operator=(const Socks5Bridge&) = delete;
+
+    bool Start(std::wstring& error) {
+        WSADATA wsa{};
+        const int startup = ::WSAStartup(MAKEWORD(2, 2), &wsa);
+        if (startup != 0) {
+            error = L"无法初始化 Winsock（SOCKS5 代理需要，错误 " +
+                    std::to_wstring(startup) + L"）";
+            return false;
+        }
+        wsaStarted_ = true;
+        SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) {
+            error = L"无法创建本地 SOCKS5 桥接套接字（错误 " +
+                    std::to_wstring(::WSAGetLastError()) + L"）";
+            Stop();
+            return false;
+        }
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = 0;
+        if (::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+            ::listen(listener, SOMAXCONN) != 0) {
+            error = L"无法监听本地 SOCKS5 桥接端口（错误 " +
+                    std::to_wstring(::WSAGetLastError()) + L"）";
+            ::closesocket(listener);
+            Stop();
+            return false;
+        }
+        int nameLength = static_cast<int>(sizeof(address));
+        if (::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &nameLength) != 0) {
+            error = L"无法读取本地 SOCKS5 桥接端口（错误 " +
+                    std::to_wstring(::WSAGetLastError()) + L"）";
+            ::closesocket(listener);
+            Stop();
+            return false;
+        }
+        listenSocket_ = listener;
+        listenPort_ = ntohs(address.sin_port);
+        acceptThread_ = std::thread([this] { AcceptLoop(); });
+        return true;
+    }
+
+    unsigned short Port() const { return listenPort_; }
+
+private:
+    void Stop() {
+        stopping_.store(true);
+        if (listenSocket_ != INVALID_SOCKET) {
+            ::closesocket(listenSocket_);
+            listenSocket_ = INVALID_SOCKET;
+        }
+        if (acceptThread_.joinable()) acceptThread_.join();
+        std::vector<std::shared_ptr<SocksClientConnection>> clients;
+        {
+            std::lock_guard<std::mutex> lock(clientsMutex_);
+            clients.swap(clients_);
+        }
+        for (const auto& client : clients) {
+            {
+                std::lock_guard<std::mutex> lock(client->mutex);
+                if (client->socket != INVALID_SOCKET) ::shutdown(client->socket, SD_BOTH);
+            }
+        }
+        for (const auto& client : clients) {
+            if (client->worker.joinable()) client->worker.join();
+            std::lock_guard<std::mutex> lock(client->mutex);
+            if (client->socket != INVALID_SOCKET) {
+                ::closesocket(client->socket);
+                client->socket = INVALID_SOCKET;
+            }
+        }
+        if (wsaStarted_) {
+            ::WSACleanup();
+            wsaStarted_ = false;
+        }
+    }
+
+    void AcceptLoop() {
+        while (!stopping_.load()) {
+            SOCKET accepted = ::accept(listenSocket_, nullptr, nullptr);
+            if (accepted == INVALID_SOCKET) {
+                if (stopping_.load()) break;
+                ::Sleep(10);
+                continue;
+            }
+            auto client = std::make_shared<SocksClientConnection>();
+            client->socket = accepted;
+            {
+                std::lock_guard<std::mutex> lock(clientsMutex_);
+                if (stopping_.load()) {
+                    ::closesocket(accepted);
+                    break;
+                }
+                clients_.push_back(client);
+            }
+            client->worker = std::thread([this, client] { HandleClient(client); });
+        }
+    }
+
+    static void CloseClient(const std::shared_ptr<SocksClientConnection>& client) {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->socket != INVALID_SOCKET) {
+            ::closesocket(client->socket);
+            client->socket = INVALID_SOCKET;
+        }
+    }
+
+    static void SendHttpError(SOCKET socket, const char* status) {
+        const std::string response = std::string("HTTP/1.1 ") + status +
+                                     "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        (void)SendAll(socket, response.data(), response.size());
+    }
+
+    SOCKET ConnectThroughSocks(const std::string& targetHost, unsigned short targetPort) {
+        int wsaError = 0;
+        if (proxyHostA_.empty()) return INVALID_SOCKET;
+        SOCKET upstream = ConnectTcp(proxyHostA_, proxyPort_, wsaError);
+        if (upstream == INVALID_SOCKET) return INVALID_SOCKET;
+
+        const bool hasAuth = !usernameA_.empty();
+        std::string greeting;
+        greeting.push_back(0x05);  // VER
+        if (hasAuth) {
+            greeting.push_back(0x02);  // offer no-auth and username/password (RFC 1929)
+            greeting.push_back(0x00);
+            greeting.push_back(0x02);
+        } else {
+            greeting.push_back(0x01);
+            greeting.push_back(0x00);
+        }
+        char reply[2] = {};
+        if (!SendAll(upstream, greeting.data(), greeting.size()) ||
+            !RecvExact(upstream, reply, sizeof(reply)) || reply[0] != 0x05) {
+            ::closesocket(upstream);
+            return INVALID_SOCKET;
+        }
+        if (reply[1] == 0x02) {
+            // RFC 1929 username/password sub-negotiation.
+            if (!hasAuth || usernameA_.size() > 255 || passwordA_.size() > 255) {
+                ::closesocket(upstream);
+                return INVALID_SOCKET;
+            }
+            std::string authRequest;
+            authRequest.push_back(0x01);  // sub-negotiation version
+            authRequest.push_back(static_cast<char>(usernameA_.size()));
+            authRequest.append(usernameA_);
+            authRequest.push_back(static_cast<char>(passwordA_.size()));
+            authRequest.append(passwordA_);
+            char authReply[2] = {};
+            if (!SendAll(upstream, authRequest.data(), authRequest.size()) ||
+                !RecvExact(upstream, authReply, sizeof(authReply)) ||
+                authReply[0] != 0x01 || authReply[1] != 0x00) {
+                ::closesocket(upstream);
+                return INVALID_SOCKET;
+            }
+        } else if (reply[1] != 0x00) {
+            ::closesocket(upstream);
+            return INVALID_SOCKET;
+        }
+
+        std::string request;
+        request.push_back(static_cast<char>(0x05));  // VER
+        request.push_back(static_cast<char>(0x01));  // CONNECT
+        request.push_back(static_cast<char>(0x00));  // RSV
+        in_addr ipv4{};
+        in6_addr ipv6{};
+        if (::inet_pton(AF_INET, targetHost.c_str(), &ipv4) == 1) {
+            request.push_back(static_cast<char>(0x01));
+            request.append(reinterpret_cast<const char*>(&ipv4), sizeof(ipv4));
+        } else if (::inet_pton(AF_INET6, targetHost.c_str(), &ipv6) == 1) {
+            request.push_back(static_cast<char>(0x04));
+            request.append(reinterpret_cast<const char*>(&ipv6), sizeof(ipv6));
+        } else {
+            if (targetHost.empty() || targetHost.size() > 255) {
+                ::closesocket(upstream);
+                return INVALID_SOCKET;
+            }
+            request.push_back(static_cast<char>(0x03));
+            request.push_back(static_cast<char>(targetHost.size()));
+            request.append(targetHost);
+        }
+        request.push_back(static_cast<char>((targetPort >> 8) & 0xFF));
+        request.push_back(static_cast<char>(targetPort & 0xFF));
+        if (!SendAll(upstream, request.data(), request.size())) {
+            ::closesocket(upstream);
+            return INVALID_SOCKET;
+        }
+
+        unsigned char head[4] = {};
+        if (!RecvExact(upstream, reinterpret_cast<char*>(head), sizeof(head)) ||
+            head[0] != 0x05 || head[1] != 0x00) {
+            ::closesocket(upstream);
+            return INVALID_SOCKET;
+        }
+        size_t addressBytes = 0;
+        if (head[3] == 0x01) {
+            addressBytes = 4;
+        } else if (head[3] == 0x04) {
+            addressBytes = 16;
+        } else if (head[3] == 0x03) {
+            char length = 0;
+            if (!RecvExact(upstream, &length, 1)) {
+                ::closesocket(upstream);
+                return INVALID_SOCKET;
+            }
+            addressBytes = static_cast<unsigned char>(length);
+        } else {
+            ::closesocket(upstream);
+            return INVALID_SOCKET;
+        }
+        std::vector<char> skip(addressBytes + 2);
+        if (!RecvExact(upstream, skip.data(), skip.size())) {
+            ::closesocket(upstream);
+            return INVALID_SOCKET;
+        }
+        return upstream;
+    }
+
+    static bool SplitHostPort(const std::string& authority, std::string& host,
+                              unsigned short& port, unsigned short defaultPort) {
+        std::string text = authority;
+        const size_t at = text.rfind('@');
+        if (at != std::string::npos) text = text.substr(at + 1);
+        if (text.empty()) return false;
+        if (text[0] == '[') {
+            const size_t close = text.find(']');
+            if (close == std::string::npos) return false;
+            host = text.substr(1, close - 1);
+            if (close + 1 < text.size()) {
+                if (text[close + 1] != ':') return false;
+                const std::string portText = text.substr(close + 2);
+                if (portText.empty()) return false;
+                const int parsed = _wtoi(U82W(portText).c_str());
+                if (parsed == 0 || parsed > 65535) return false;
+                port = static_cast<unsigned short>(parsed);
+            } else {
+                port = defaultPort;
+            }
+            return !host.empty();
+        }
+        const size_t firstColon = text.find(':');
+        if (firstColon == std::string::npos) {
+            host = text;
+            port = defaultPort;
+            return true;
+        }
+        if (text.find(':', firstColon + 1) != std::string::npos) {
+            return false;  // bare IPv6 without brackets is ambiguous
+        }
+        host = text.substr(0, firstColon);
+        const std::string portText = text.substr(firstColon + 1);
+        if (host.empty() || portText.empty()) return false;
+        const int parsed = _wtoi(U82W(portText).c_str());
+        if (parsed == 0 || parsed > 65535) return false;
+        port = static_cast<unsigned short>(parsed);
+        return true;
+    }
+
+    static bool StartsWithHttpScheme(const std::string& text) {
+        return text.size() >= 7 && _strnicmp(text.c_str(), "http://", 7) == 0;
+    }
+
+    static void Relay(SOCKET a, SOCKET b) {
+        char buffer[16384];
+        while (true) {
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(a, &readable);
+            FD_SET(b, &readable);
+            timeval timeout{1, 0};
+            const int ready = ::select(0, &readable, nullptr, nullptr, &timeout);
+            if (ready == SOCKET_ERROR) break;
+            if (ready == 0) continue;
+            if (FD_ISSET(a, &readable)) {
+                const int got = ::recv(a, buffer, static_cast<int>(sizeof(buffer)), 0);
+                if (got <= 0) break;
+                if (!SendAll(b, buffer, static_cast<size_t>(got))) break;
+            }
+            if (FD_ISSET(b, &readable)) {
+                const int got = ::recv(b, buffer, static_cast<int>(sizeof(buffer)), 0);
+                if (got <= 0) break;
+                if (!SendAll(a, buffer, static_cast<size_t>(got))) break;
+            }
+        }
+        ::shutdown(a, SD_BOTH);
+        ::shutdown(b, SD_BOTH);
+    }
+
+    void HandleClient(const std::shared_ptr<SocksClientConnection>& client) {
+        SOCKET downstream = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lock(client->mutex);
+            downstream = client->socket;
+        }
+        if (downstream == INVALID_SOCKET) return;
+        DWORD timeout = 30000;
+        (void)::setsockopt(downstream, SOL_SOCKET, SO_RCVTIMEO,
+                           reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+
+        std::string received;
+        char chunk[4096];
+        size_t headerEnd = std::string::npos;
+        while ((headerEnd = received.find("\r\n\r\n")) == std::string::npos) {
+            if (received.size() > 65536) {
+                SendHttpError(downstream, "431 Request Header Fields Too Large");
+                CloseClient(client);
+                return;
+            }
+            const int got = ::recv(downstream, chunk, static_cast<int>(sizeof(chunk)), 0);
+            if (got <= 0) {
+                CloseClient(client);
+                return;
+            }
+            received.append(chunk, static_cast<size_t>(got));
+        }
+        const size_t lineEnd = received.find("\r\n");
+        if (lineEnd == std::string::npos || lineEnd > headerEnd) {
+            SendHttpError(downstream, "400 Bad Request");
+            CloseClient(client);
+            return;
+        }
+        const std::string firstLine = received.substr(0, lineEnd);
+        const size_t firstSpace = firstLine.find(' ');
+        const size_t secondSpace = firstSpace == std::string::npos
+                                       ? std::string::npos
+                                       : firstLine.find(' ', firstSpace + 1);
+        if (firstSpace == std::string::npos || secondSpace == std::string::npos) {
+            SendHttpError(downstream, "400 Bad Request");
+            CloseClient(client);
+            return;
+        }
+        const std::string method = firstLine.substr(0, firstSpace);
+        const std::string target = firstLine.substr(firstSpace + 1, secondSpace - firstSpace - 1);
+        const std::string version = firstLine.substr(secondSpace + 1);
+        const std::string rest = received.substr(headerEnd + 4);
+
+        std::string targetHost;
+        unsigned short targetPort = 0;
+        std::string requestToSend;
+        if (method == "CONNECT") {
+            if (!SplitHostPort(target, targetHost, targetPort, 443)) {
+                SendHttpError(downstream, "400 Bad Request");
+                CloseClient(client);
+                return;
+            }
+        } else {
+            if (!StartsWithHttpScheme(target)) {
+                SendHttpError(downstream, "400 Bad Request");
+                CloseClient(client);
+                return;
+            }
+            const size_t authorityStart = 7;
+            const size_t slash = target.find_first_of("/?", authorityStart);
+            const std::string authority = target.substr(
+                authorityStart, slash == std::string::npos ? std::string::npos : slash - authorityStart);
+            if (!SplitHostPort(authority, targetHost, targetPort, 80)) {
+                SendHttpError(downstream, "400 Bad Request");
+                CloseClient(client);
+                return;
+            }
+            std::string path = "/";
+            if (slash != std::string::npos) {
+                path = target[slash] == '?' ? "/" + target.substr(slash) : target.substr(slash);
+            }
+            requestToSend = method + " " + path + " " + version + "\r\n" +
+                            received.substr(lineEnd + 2, headerEnd + 4 - (lineEnd + 2)) + rest;
+        }
+
+        SOCKET upstream = ConnectThroughSocks(targetHost, targetPort);
+        if (upstream == INVALID_SOCKET) {
+            SendHttpError(downstream, "502 Bad Gateway");
+            CloseClient(client);
+            return;
+        }
+        (void)::setsockopt(upstream, SOL_SOCKET, SO_RCVTIMEO,
+                           reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+
+        if (method == "CONNECT") {
+            const char established[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
+            if (!SendAll(downstream, established, sizeof(established) - 1)) {
+                ::closesocket(upstream);
+                CloseClient(client);
+                return;
+            }
+            if (!rest.empty() && !SendAll(upstream, rest.data(), rest.size())) {
+                ::closesocket(upstream);
+                CloseClient(client);
+                return;
+            }
+        } else {
+            if (!SendAll(upstream, requestToSend.data(), requestToSend.size())) {
+                ::closesocket(upstream);
+                SendHttpError(downstream, "502 Bad Gateway");
+                CloseClient(client);
+                return;
+            }
+        }
+        Relay(downstream, upstream);
+        ::closesocket(upstream);
+        CloseClient(client);
+    }
+
+    std::string proxyHostA_;
+    unsigned short proxyPort_ = 0;
+    std::string usernameA_;
+    std::string passwordA_;
+    SOCKET listenSocket_ = INVALID_SOCKET;
+    unsigned short listenPort_ = 0;
+    bool wsaStarted_ = false;
+    std::atomic<bool> stopping_{false};
+    std::thread acceptThread_;
+    std::mutex clientsMutex_;
+    std::vector<std::shared_ptr<SocksClientConnection>> clients_;
+};
+
 // ---------------------------------------------------------------- HTTP calls
 
 // Queries a string header; tolerates the documented byte/character ambiguity of
@@ -440,6 +1011,9 @@ bool QueryContentLength(HINTERNET request, uint64_t& total) {
 }
 
 struct HttpRequest {
+    // Declared first so it is destroyed last: WinHTTP handles referencing the
+    // loopback bridge must be closed before the bridge shuts down.
+    std::unique_ptr<Socks5Bridge> socksBridge;
     WinHttpHandle session;
     WinHttpHandle connection;
     WinHttpHandle request;   // destroyed first: children before parents
@@ -456,17 +1030,41 @@ bool OpenGet(const ParsedUrl& parsed, bool followRedirects, int timeoutMs,
         error = HttpTransportError(code);
         return false;
     };
-    // Follow the proxy the user configured in Windows (static proxy, PAC or
-    // WPAD).  DEFAULT_PROXY only applies the machine-wide WinHTTP setting,
-    // which is "direct access" by default; hosts that are only reachable
-    // through the system proxy (GitHub behind a local proxy, for example) then
-    // time out intermittently.
-    request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!request.session) {
-        // Windows 8.0 and older reject the automatic access type.
-        request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    const HttpProxyConfig proxy = HttpGetProxyConfig();
+    if (proxy.mode == HttpProxyMode::System) {
+        // Follow the proxy the user configured in Windows (static proxy, PAC or
+        // WPAD).  DEFAULT_PROXY only applies the machine-wide WinHTTP setting,
+        // which is "direct access" by default; hosts that are only reachable
+        // through the system proxy (GitHub behind a local proxy, for example)
+        // then time out intermittently.
+        request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+        if (!request.session) {
+            // Windows 8.0 and older reject the automatic access type.
+            request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+            if (!request.session) return fail(::GetLastError());
+        }
+    } else {
+        std::wstring proxyName;
+        if (proxy.mode == HttpProxyMode::Socks5) {
+            auto bridge = std::make_unique<Socks5Bridge>(proxy.host, proxy.port,
+                                                        proxy.username, proxy.password);
+            std::wstring bridgeError;
+            if (!bridge->Start(bridgeError)) {
+                request.errorCode = ERROR_WINHTTP_CANNOT_CONNECT;
+                error = bridgeError;
+                return false;
+            }
+            proxyName = L"127.0.0.1:" + std::to_wstring(bridge->Port());
+            request.socksBridge = std::move(bridge);
+        } else {
+            proxyName = HttpProxyEndpoint(proxy);
+        }
+        // Named proxy: WinHTTP bypass list is empty, so every request (including
+        // loopback targets in tests) goes through the configured proxy.
+        request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                                            proxyName.c_str(), WINHTTP_NO_PROXY_BYPASS, 0));
         if (!request.session) return fail(::GetLastError());
     }
 
@@ -495,10 +1093,47 @@ bool OpenGet(const ParsedUrl& parsed, bool followRedirects, int timeoutMs,
     (void)::WinHttpAddRequestHeaders(request.request.handle, L"Accept-Encoding: identity\r\n",
                                      static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
 
-    if (!::WinHttpSendRequest(request.request.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                              WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
-        return fail(::GetLastError());
-    if (!::WinHttpReceiveResponse(request.request.handle, nullptr)) return fail(::GetLastError());
+    const bool httpAuth = proxy.mode == HttpProxyMode::Http && !proxy.username.empty();
+    if (httpAuth) {
+        // Preemptive proxy credentials for plain HTTP requests; CONNECT tunnels
+        // fall back to WinHttpSetCredentials below if the proxy challenges.
+        const std::wstring token = L"Proxy-Authorization: Basic " +
+                                   U82W(Base64Encode(W2U8(proxy.username) + ":" +
+                                                     W2U8(proxy.password))) +
+                                   L"\r\n";
+        (void)::WinHttpAddRequestHeaders(request.request.handle, token.c_str(),
+                                         static_cast<DWORD>(-1),
+                                         WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+
+    bool received = false;
+    DWORD sendError = 0;
+    if (::WinHttpSendRequest(request.request.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        if (::WinHttpReceiveResponse(request.request.handle, nullptr)) {
+            received = true;
+        } else {
+            sendError = ::GetLastError();
+        }
+    } else {
+        sendError = ::GetLastError();
+    }
+    if (!received && httpAuth && sendError == ERROR_WINHTTP_LOGIN_FAILURE) {
+        // The proxy demanded authentication (e.g. CONNECT for HTTPS).  Supply
+        // the credentials explicitly and retry once.
+        if (::WinHttpSetCredentials(request.request.handle, WINHTTP_AUTH_TARGET_PROXY,
+                                    WINHTTP_AUTH_SCHEME_BASIC, proxy.username.c_str(),
+                                    proxy.password.c_str(), nullptr)) {
+            if (::WinHttpSendRequest(request.request.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                     WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                ::WinHttpReceiveResponse(request.request.handle, nullptr)) {
+                received = true;
+            } else {
+                sendError = ::GetLastError();
+            }
+        }
+    }
+    if (!received) return fail(sendError ? sendError : ::GetLastError());
     if (!QueryStatus(request.request.handle, request.status)) return fail(::GetLastError());
     request.effectiveUrl = QueryStringOption(request.request.handle, WINHTTP_OPTION_URL);
     return true;
@@ -1035,4 +1670,264 @@ bool HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
         result.error = L"下载失败：内存不足或发生未知错误";
         return false;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Proxy configuration
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const wchar_t* const kInvalidProxyCharacters = L"/\\?#@[]";
+
+bool IsAsciiSpaceOrControl(wchar_t c) {
+    return c <= 0x20 || c == 0x7f;
+}
+
+bool ParsePortNumber(const std::wstring& text, unsigned short& port) {
+    if (text.empty() || text.size() > 5) return false;
+    unsigned long value = 0;
+    for (wchar_t c : text) {
+        if (c < L'0' || c > L'9') return false;
+        value = value * 10 + static_cast<unsigned long>(c - L'0');
+    }
+    if (value == 0 || value > 65535) return false;
+    port = static_cast<unsigned short>(value);
+    return true;
+}
+
+}  // namespace
+
+bool HttpValidateProxyConfig(const HttpProxyConfig& config, std::wstring& error) {
+    error.clear();
+    if (config.mode == HttpProxyMode::System) return true;
+    if (config.host.empty()) {
+        error = L"代理服务器地址不能为空";
+        return false;
+    }
+    for (wchar_t c : config.host) {
+        if (IsAsciiSpaceOrControl(c) || wcschr(kInvalidProxyCharacters, c) != nullptr) {
+            error = L"代理服务器地址包含无效字符：" + config.host;
+            return false;
+        }
+    }
+    if (config.host.find(L':') != std::wstring::npos) {
+        in6_addr address{};
+        if (::InetPtonW(AF_INET6, config.host.c_str(), &address) != 1) {
+            error = L"IPv6 代理地址无效（需使用方括号），示例：[::1]:8080";
+            return false;
+        }
+    }
+    if (config.port == 0) {
+        error = L"代理端口无效（范围 1-65535）";
+        return false;
+    }
+    const bool hasUser = !config.username.empty();
+    const bool hasPass = !config.password.empty();
+    if (hasUser != hasPass) {
+        error = L"代理用户名和密码必须同时填写或同时留空";
+        return false;
+    }
+    if (hasUser) {
+        for (wchar_t c : config.username) {
+            if (c < 0x20 || c == 0x7f || c == L':') {
+                error = L"代理用户名不能包含控制字符或冒号";
+                return false;
+            }
+        }
+        for (wchar_t c : config.password) {
+            if (c < 0x20 || c == 0x7f) {
+                error = L"代理密码不能包含控制字符";
+                return false;
+            }
+        }
+        if (config.mode == HttpProxyMode::Socks5) {
+            const size_t userBytes = W2U8(config.username).size();
+            const size_t passBytes = W2U8(config.password).size();
+            if (userBytes == 0 || userBytes > 255 || passBytes == 0 || passBytes > 255) {
+                error = L"SOCKS5 用户名和密码的 UTF-8 长度须为 1-255 字节";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool HttpParseProxySpec(const std::wstring& text, HttpProxyConfig& config,
+                        std::wstring& error) {
+    config = HttpProxyConfig();
+    error.clear();
+    const std::wstring trimmed = TrimW(text);
+    if (trimmed.empty()) {
+        error = L"代理地址为空";
+        return false;
+    }
+    const std::wstring lower = ToLowerCopy(trimmed);
+    if (lower == L"system" || lower == L"auto" || lower == L"default") {
+        config.mode = HttpProxyMode::System;
+        return true;
+    }
+    const size_t separator = trimmed.find(L"://");
+    if (separator == std::wstring::npos) {
+        error = L"代理地址必须为 system、http://host:port 或 socks5://host:port";
+        return false;
+    }
+    const std::wstring scheme = ToLowerCopy(trimmed.substr(0, separator));
+    HttpProxyConfig parsed;
+    unsigned short defaultPort = 0;
+    if (scheme == L"http") {
+        parsed.mode = HttpProxyMode::Http;
+        defaultPort = 80;
+    } else if (scheme == L"socks5" || scheme == L"socks5h" || scheme == L"socks") {
+        parsed.mode = HttpProxyMode::Socks5;
+        defaultPort = 1080;
+    } else {
+        error = L"不支持的代理协议：" + scheme + L"（仅支持 http:// 与 socks5://）";
+        return false;
+    }
+    const std::wstring rawRest = trimmed.substr(separator + 3);
+    if (rawRest.empty()) {
+        error = L"代理服务器地址不能为空";
+        return false;
+    }
+    for (wchar_t c : rawRest) {
+        if (IsAsciiSpaceOrControl(c)) {
+            error = L"代理地址不能包含空白字符";
+            return false;
+        }
+        if (c == L'/' || c == L'\\' || c == L'?' || c == L'#') {
+            error = L"代理地址不能包含路径或查询";
+            return false;
+        }
+    }
+    std::wstring userinfo;
+    std::wstring rest = rawRest;
+    const size_t at = rest.rfind(L'@');
+    if (at != std::wstring::npos) {
+        userinfo = rest.substr(0, at);
+        rest = rest.substr(at + 1);
+        if (rest.empty()) {
+            error = L"代理服务器地址不能为空";
+            return false;
+        }
+    }
+    std::wstring host;
+    std::wstring portText;
+    if (rest[0] == L'[') {
+        const size_t close = rest.find(L']');
+        if (close == std::wstring::npos) {
+            error = L"IPv6 代理地址缺少右方括号";
+            return false;
+        }
+        host = rest.substr(1, close - 1);
+        const std::wstring tail = rest.substr(close + 1);
+        if (!tail.empty()) {
+            if (tail[0] != L':') {
+                error = L"代理地址格式无效，应为 [IPv6]:端口";
+                return false;
+            }
+            portText = tail.substr(1);
+            if (portText.empty()) {
+                error = L"代理端口不能为空";
+                return false;
+            }
+        }
+    } else {
+        const size_t colon = rest.find(L':');
+        if (colon == std::wstring::npos) {
+            host = rest;
+        } else {
+            if (rest.find(L':', colon + 1) != std::wstring::npos) {
+                error = L"IPv6 代理地址需使用方括号，示例：[::1]:8080";
+                return false;
+            }
+            host = rest.substr(0, colon);
+            portText = rest.substr(colon + 1);
+            if (portText.empty()) {
+                error = L"代理端口不能为空";
+                return false;
+            }
+        }
+    }
+    parsed.host = host;
+    if (!userinfo.empty()) {
+        const size_t colon = userinfo.find(L':');
+        const std::wstring rawUser =
+            colon == std::wstring::npos ? userinfo : userinfo.substr(0, colon);
+        const std::wstring rawPass =
+            colon == std::wstring::npos ? std::wstring() : userinfo.substr(colon + 1);
+        parsed.username = PercentDecodeToWide(rawUser);
+        parsed.password = PercentDecodeToWide(rawPass);
+    }
+    if (portText.empty()) {
+        parsed.port = defaultPort;
+    } else if (!ParsePortNumber(portText, parsed.port)) {
+        error = L"代理端口无效（范围 1-65535）：" + portText;
+        return false;
+    }
+    if (!HttpValidateProxyConfig(parsed, error)) return false;
+    config = parsed;
+    return true;
+}
+
+const wchar_t* HttpProxyModeToken(HttpProxyMode mode) {
+    switch (mode) {
+        case HttpProxyMode::Http: return L"http";
+        case HttpProxyMode::Socks5: return L"socks5";
+        case HttpProxyMode::System:
+        default: return L"system";
+    }
+}
+
+std::wstring HttpProxyEndpoint(const HttpProxyConfig& config) {
+    if (config.mode == HttpProxyMode::System || config.host.empty() || config.port == 0)
+        return std::wstring();
+    const std::wstring host = config.host.find(L':') != std::wstring::npos
+                                  ? L"[" + config.host + L"]"
+                                  : config.host;
+    return host + L":" + std::to_wstring(static_cast<unsigned>(config.port));
+}
+
+std::wstring HttpProxyDescribe(const HttpProxyConfig& config) {
+    std::wstring description;
+    switch (config.mode) {
+        case HttpProxyMode::Http:
+            description = L"HTTP 代理 " + HttpProxyEndpoint(config);
+            break;
+        case HttpProxyMode::Socks5:
+            description = L"SOCKS5 代理 " + HttpProxyEndpoint(config);
+            break;
+        case HttpProxyMode::System:
+        default:
+            return L"系统代理（Windows 默认，自动检测/PAC）";
+    }
+    if (!config.username.empty()) description += L"（已启用认证）";
+    return description;
+}
+
+void HttpSetProxyConfig(const HttpProxyConfig& config) {
+    std::lock_guard<std::mutex> lock(g_proxyMutex);
+    g_proxyConfig = config;
+}
+
+HttpProxyConfig HttpGetProxyConfig() {
+    std::lock_guard<std::mutex> lock(g_proxyMutex);
+    return g_proxyConfig;
+}
+
+std::vector<std::pair<std::wstring, std::wstring>> HttpProxyEnvVars(
+    const HttpProxyConfig& config) {
+    std::vector<std::pair<std::wstring, std::wstring>> vars;
+    if (config.mode == HttpProxyMode::System) return vars;
+    const std::wstring scheme = config.mode == HttpProxyMode::Socks5 ? L"socks5://" : L"http://";
+    std::wstring value = scheme;
+    if (!config.username.empty()) {
+        value += PercentEncodeUserInfo(config.username) + L":" +
+                 PercentEncodeUserInfo(config.password) + L"@";
+    }
+    value += HttpProxyEndpoint(config);
+    vars.emplace_back(L"HTTP_PROXY", value);
+    vars.emplace_back(L"HTTPS_PROXY", value);
+    vars.emplace_back(L"ALL_PROXY", value);
+    return vars;
 }

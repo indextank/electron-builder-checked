@@ -11,6 +11,9 @@
 #include <cctype>
 #include <mutex>
 #include <set>
+#include <shlobj.h>
+#include <shlguid.h>
+#include <objbase.h>
 
 // ===========================================================================
 // temporary names
@@ -89,9 +92,166 @@ static bool IsSystemDrivePath(const std::wstring& dir) {
 // Resolves the configured updater path: absolute paths are used as-is, relative
 // ones are resolved against the existing install directory.
 static std::wstring ResolveUpdaterPath(const std::wstring& dir, const std::wstring& configured) {
-    if (configured.size() >= 2 && configured[1] == L':') return configured;
-    if (configured.rfind(L"\\\\", 0) == 0) return configured;
-    return JoinPath(dir, configured);
+    // FullPath collapses the "..\.." segments a catalogue entry may carry (Hermes points
+    // from apps\desktop\release\win-unpacked back up to bin\hermes.exe), so logs, errors
+    // and the "run this manually" hint show the real absolute path.
+    if (configured.size() >= 2 && configured[1] == L':') return FullPath(configured);
+    if (configured.rfind(L"\\\\", 0) == 0) return FullPath(configured);
+    return FullPath(JoinPath(dir, configured));
+}
+
+// ===========================================================================
+// desktop shortcut for portable-launch.exe
+// ===========================================================================
+// Applications launched through portable-launch.exe (e.g. WorkBuddy, whose
+// executable ignores version.dll) must start from the launcher, otherwise the
+// data redirect in portable.ini does not apply.  After a successful upgrade,
+// add a desktop shortcut that starts portable-launch.exe when the desktop does
+// not already have a shortcut for this application.
+
+static bool PathIsInsideDir(const std::wstring& path, const std::wstring& dir) {
+    if (path.empty() || dir.empty()) return false;
+    std::wstring p = FullPath(path);
+    std::wstring d = FullPath(dir);
+    while (!d.empty() && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+    if (p.size() <= d.size()) return false;
+    if (_wcsnicmp(p.c_str(), d.c_str(), d.size()) != 0) return false;
+    return p[d.size()] == L'\\' || p[d.size()] == L'/';
+}
+
+static std::wstring ResolveShortcutTarget(const std::wstring& lnkPath) {
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, (void**)&link)) || !link)
+        return std::wstring();
+    std::wstring target;
+    IPersistFile* file = nullptr;
+    if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, (void**)&file)) && file) {
+        if (SUCCEEDED(file->Load(lnkPath.c_str(), STGM_READ))) {
+            wchar_t buf[MAX_PATH] = {};
+            if (SUCCEEDED(link->GetPath(buf, _countof(buf), nullptr, 0)) && buf[0]) target = buf;
+        }
+        file->Release();
+    }
+    link->Release();
+    return target;
+}
+
+static bool DesktopHasAppShortcut(const std::wstring& desktopDir, const std::wstring& shortcutBase,
+                                  const std::wstring& installDir) {
+    if (desktopDir.empty() || !DirExists(desktopDir)) return false;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(FixLongPath(JoinPath(desktopDir, L"*.lnk")).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (_wcsicmp(BaseNameNoExt(fd.cFileName).c_str(), shortcutBase.c_str()) == 0) {
+            found = true;
+            break;
+        }
+        const std::wstring target = ResolveShortcutTarget(JoinPath(desktopDir, fd.cFileName));
+        if (!target.empty() && PathIsInsideDir(target, installDir)) {
+            found = true;
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
+}
+
+static bool CreateShellLink(const std::wstring& lnkPath, const std::wstring& target,
+                            const std::wstring& workingDir, const std::wstring& description,
+                            const std::wstring& iconPath, std::wstring& error) {
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, (void**)&link)) || !link) {
+        error = L"COM 创建 ShellLink 失败";
+        return false;
+    }
+    link->SetPath(target.c_str());
+    link->SetWorkingDirectory(workingDir.c_str());
+    if (!description.empty()) link->SetDescription(description.c_str());
+    link->SetIconLocation(iconPath.c_str(), 0);
+    bool ok = false;
+    IPersistFile* file = nullptr;
+    if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, (void**)&file)) && file) {
+        HRESULT hr = file->Save(lnkPath.c_str(), TRUE);
+        ok = SUCCEEDED(hr);
+        if (!ok) error = L"保存快捷方式失败";
+        file->Release();
+    } else {
+        error = L"IPersistFile 不可用";
+    }
+    link->Release();
+    return ok;
+}
+
+static void EnsureDesktopShortcut(const UpgradeRequest& req, const LogFn& log) {
+    if (req.row.portableDir.empty()) return;
+    const std::wstring launcher = JoinPath(req.row.portableDir, L"portable-launch.exe");
+    if (!FileExists(launcher)) return;
+
+    std::wstring shortcutBase = BaseNameNoExt(FileNameOf(req.row.exePath));
+    if (shortcutBase.empty()) shortcutBase = BaseNameNoExt(FileNameOf(launcher));
+    if (shortcutBase.empty()) return;
+
+    std::wstring desktopDir;
+    bool overridden = false;
+    wchar_t envBuf[MAX_PATH] = {};
+    DWORD envLen = GetEnvironmentVariableW(L"ELECTRON_BUILDER_CHECKED_DESKTOP_DIR", envBuf, _countof(envBuf));
+    if (envLen > 0 && envLen < _countof(envBuf)) {
+        desktopDir = FullPath(envBuf);
+        overridden = true;
+    } else {
+        PWSTR path = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &path)) && path) {
+            desktopDir = path;
+            CoTaskMemFree(path);
+        } else {
+            wchar_t buf[MAX_PATH] = {};
+            if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, buf)) && buf[0])
+                desktopDir = buf;
+        }
+    }
+    if (desktopDir.empty()) {
+        if (log) log(L"[升级] 提示：无法定位桌面目录，未创建快捷方式");
+        return;
+    }
+
+    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    struct ComGuard {
+        bool active;
+        explicit ComGuard(bool a) : active(a) {}
+        ~ComGuard() { if (active) CoUninitialize(); }
+    } comGuard(SUCCEEDED(hrInit));
+
+    bool exists = DesktopHasAppShortcut(desktopDir, shortcutBase, req.row.portableDir);
+    if (!exists && !overridden) {
+        PWSTR pub = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_PublicDesktop, 0, nullptr, &pub)) && pub) {
+            exists = DesktopHasAppShortcut(pub, shortcutBase, req.row.portableDir);
+            CoTaskMemFree(pub);
+        }
+    }
+    if (exists) {
+        if (log) log(L"[升级] 桌面已存在快捷方式，跳过创建: " + shortcutBase + L".lnk");
+        return;
+    }
+    if (!DirExists(desktopDir)) {
+        if (log) log(L"[升级] 提示：桌面目录不存在，未创建快捷方式: " + desktopDir);
+        return;
+    }
+
+    const std::wstring lnkPath = JoinPath(desktopDir, shortcutBase + L".lnk");
+    const std::wstring description = req.row.name.empty() ? shortcutBase : req.row.name;
+    std::wstring createError;
+    if (CreateShellLink(lnkPath, launcher, req.row.portableDir, description, launcher, createError)) {
+        if (log) log(L"[升级] 已创建桌面快捷方式: " + lnkPath + L" -> " + launcher);
+    } else {
+        if (log) log(L"[升级] 警告：创建桌面快捷方式失败: " + createError);
+    }
 }
 
 // ===========================================================================
@@ -109,6 +269,10 @@ const wchar_t* UpgradeErrorCodeToken(UpgradeErrorCode code) {
     case UpgradeErrorCode::PortableDirInvalid: return L"portable-dir-invalid";
     case UpgradeErrorCode::AppRunning: return L"app-running";
     case UpgradeErrorCode::EngineMissing: return L"engine-missing";
+    case UpgradeErrorCode::UpdaterMissing: return L"updater-missing";
+    case UpgradeErrorCode::UpdaterFailed: return L"updater-failed";
+    case UpgradeErrorCode::UpdaterTimeout: return L"updater-timeout";
+    case UpgradeErrorCode::SystemDriveRefused: return L"system-drive-refused";
     case UpgradeErrorCode::TempDirFailed: return L"temp-dir-failed";
     case UpgradeErrorCode::DownloadCancelled: return L"download-cancelled";
     case UpgradeErrorCode::DownloadFailed: return L"download-failed";
@@ -314,6 +478,15 @@ static std::wstring TailLines(const std::wstring& text, size_t maxLines) {
     return out;
 }
 
+// A file the current account cannot even read is almost always owned/created by
+// another Windows account or by an elevated process (e.g. an update that ran with
+// administrator rights).  Say how to repair it instead of leaving a bare "错误码 5".
+static std::wstring UpdaterPermissionHint(const std::wstring& installDir) {
+    return L"。该文件可能由其他 Windows 账户或管理员创建，当前账户无权读取/执行；"
+           L"请以管理员身份修复安装目录权限（takeown /f \"" + installDir + L"\" /r /d y 与 "
+           L"icacls \"" + installDir + L"\" /reset /t /c /q），或改用能够运行该更新器的账户。";
+}
+
 // Runs the application's own updater in place.  Nothing is downloaded or copied by
 // us: the updater keeps the existing install directory (working directory + a home
 // environment variable pinned to it) and the system drive is refused up front.
@@ -335,6 +508,15 @@ static UpgradeResult RunOfficialUpdater(const UpgradeRequest& req, UpgradeResult
     result.updaterExe = updater;
     if (!FileExists(updater)) {
         return fail(UpgradeErrorCode::UpdaterMissing, L"未找到官方更新器: " + updater);
+    }
+    // Reading is a cheap, deterministic pre-flight: a denied read would otherwise
+    // surface as an opaque CreateProcess failure ("错误码 5") after the wait phase.
+    DWORD accessError = 0;
+    if (!CanReadFile(updater, accessError)) {
+        return fail(UpgradeErrorCode::UpdaterFailed,
+                    L"官方更新器无法读取（错误码 " + std::to_wstring(accessError) + L"：" +
+                        DescribeWin32Error(accessError) + L"）: " + updater +
+                        UpdaterPermissionHint(req.row.portableDir));
     }
     if (req.config.requireNonSystemDrive && IsSystemDrivePath(req.row.portableDir)) {
         return fail(UpgradeErrorCode::SystemDriveRefused,
@@ -367,18 +549,25 @@ static UpgradeResult RunOfficialUpdater(const UpgradeRequest& req, UpgradeResult
     std::wstring command = L"\"" + updater + L"\"";
     if (!req.config.updaterArgs.empty()) command += L" " + req.config.updaterArgs;
     if (emit) emit(UpgradeState::RunningUpdater, 0);
+    const HttpProxyConfig effectiveProxy = HttpGetProxyConfig();
+    const std::vector<std::pair<std::wstring, std::wstring>> proxyEnv =
+        HttpProxyEnvVars(effectiveProxy);
     if (log) {
         log(L"[更新] 运行官方更新器: " + command);
         log(L"[更新] 工作目录: " + req.row.portableDir + L"（保持现有安装路径，不写入系统盘）");
         if (!req.config.updaterHomeEnv.empty()) {
             log(L"[更新] " + req.config.updaterHomeEnv + L"=" + req.row.portableDir);
         }
+        if (!proxyEnv.empty()) {
+            log(L"[更新] 已向官方更新器注入代理环境变量: " + HttpProxyDescribe(effectiveProxy));
+        }
         log(L"[更新] 最长等待 " + std::to_wstring(req.config.updaterTimeoutSeconds) + L" 秒");
     }
 
     CapturedProcess run = RunProcessCapture(updater, req.config.updaterArgs, req.row.portableDir,
                                             req.config.updaterHomeEnv, req.row.portableDir,
-                                            req.config.updaterTimeoutSeconds, cancelled);
+                                            req.config.updaterTimeoutSeconds, cancelled,
+                                            proxyEnv);
     result.updaterExitCode = run.started ? (int)run.exitCode : -1;
     if (!run.output.empty()) {
         std::wstring tail = TailLines(run.output, 12);
@@ -388,8 +577,9 @@ static UpgradeResult RunOfficialUpdater(const UpgradeRequest& req, UpgradeResult
         }
     }
     if (!run.started) {
-        return fail(UpgradeErrorCode::UpdaterFailed,
-                    L"无法启动官方更新器: " + (run.error.empty() ? std::wstring(L"未知原因") : run.error));
+        std::wstring reason = run.error.empty() ? std::wstring(L"未知原因") : run.error;
+        if (run.win32Error == ERROR_ACCESS_DENIED) reason += UpdaterPermissionHint(req.row.portableDir);
+        return fail(UpgradeErrorCode::UpdaterFailed, L"无法启动官方更新器: " + reason);
     }
     if (run.cancelled) return fail(UpgradeErrorCode::Cancelled, L"已取消升级（官方更新器已终止）");
     if (run.timedOut) {
@@ -400,7 +590,20 @@ static UpgradeResult RunOfficialUpdater(const UpgradeRequest& req, UpgradeResult
     if (run.exitCode != 0) {
         std::wstring detail = L"官方更新器退出码 " + std::to_wstring(run.exitCode);
         std::wstring tail = TailLines(run.output, 5);
-        if (!tail.empty()) detail += L"：\n" + tail;
+        if (!tail.empty()) {
+            detail += L"：\n" + tail;
+        } else {
+            // Dying without a single line of output usually means the updater could not
+            // reach its own runtime (a stub/launcher whose interpreter directory is not
+            // readable for this account).  Name the manual command that shows the real
+            // error instead of leaving a bare exit code.
+            std::wstring rerun = L"\"" + updater + L"\"";
+            if (!req.config.updaterArgs.empty()) rerun += L" " + req.config.updaterArgs;
+            detail += L"，且没有任何输出。请手动运行该命令确认原因: " + rerun +
+                      L"；若更新器依赖的解释器或运行时目录由其他 Windows 账户或管理员创建，"
+                      L"当前账户可能无权读取，请以管理员身份修复安装目录权限（takeown / icacls），"
+                      L"或改用能够运行它的账户。";
+        }
         return fail(UpgradeErrorCode::UpdaterFailed, detail);
     }
 
@@ -413,6 +616,7 @@ static UpgradeResult RunOfficialUpdater(const UpgradeRequest& req, UpgradeResult
         if (!result.currentAfter.empty()) log(L"[升级] 升级后版本: " + result.currentAfter);
         else log(L"[升级] 更新器未报告版本，请启动应用确认");
     }
+    EnsureDesktopShortcut(req, log);
     return result;
 }
 
@@ -654,6 +858,7 @@ UpgradeResult RunSoftwareUpgrade(const UpgradeRequest& req,
         if (!result.currentAfter.empty()) log(L"[升级] 升级后版本: " + result.currentAfter);
         else log(L"[升级] 警告：升级后未能读取到版本号，请启动应用确认");
     }
+    EnsureDesktopShortcut(req, log);
     emit(UpgradeState::Succeeded, 100);
     result.ok = true;
     result.state = UpgradeState::Succeeded;

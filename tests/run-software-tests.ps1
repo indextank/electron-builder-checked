@@ -80,6 +80,26 @@ function Write-TextFile([string]$path, [string]$text) {
     [IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+# Numeric comparison of dotted versions ("5.13.1" is greater than "5.12.3.0"):
+# returns -1, 0 or 1. Used where a test must not assume the host install happens
+# to be current (online version feeds move).
+function Compare-DottedVersion([string]$left, [string]$right) {
+    if (-not $left) { $left = '0' }
+    if (-not $right) { $right = '0' }
+    $a = $left.Split('.')
+    $b = $right.Split('.')
+    $n = [Math]::Max($a.Length, $b.Length)
+    for ($i = 0; $i -lt $n; $i++) {
+        $x = 0
+        $y = 0
+        if ($i -lt $a.Length) { [void][int]::TryParse($a[$i], [ref]$x) }
+        if ($i -lt $b.Length) { [void][int]::TryParse($b[$i], [ref]$y) }
+        if ($x -lt $y) { return -1 }
+        if ($x -gt $y) { return 1 }
+    }
+    return 0
+}
+
 function New-FixtureApp([string]$dir, [string]$exeName, [string]$version, [switch]$NoElectronMarkers) {
     New-Item -ItemType Directory -Force -Path (Join-Path $dir 'resources\app'), (Join-Path $dir 'data') | Out-Null
     Set-Content -LiteralPath (Join-Path $dir $exeName) -Value ("OLD-EXE-" + $version) -Encoding ASCII -NoNewline
@@ -130,6 +150,10 @@ $oldTemp = $env:TEMP
 $oldTmp = $env:TMP
 $env:TEMP = $tempDir
 $env:TMP = $tempDir
+$oldDesktopDir = $env:ELECTRON_BUILDER_CHECKED_DESKTOP_DIR
+$desktopDir = Join-Path $work 'desktop'
+New-Item -ItemType Directory -Force -Path $desktopDir | Out-Null
+$env:ELECTRON_BUILDER_CHECKED_DESKTOP_DIR = $desktopDir
 
 try {
     # ------------------------------------------------------------------
@@ -566,6 +590,10 @@ try {
     $trimAppDir = Join-Path $apps 'TrimApp'
     $sameAppDir = Join-Path $apps 'SameApp'
     $waitAppDir = Join-Path $apps 'WaitApp'
+    $launchAppDir = Join-Path $apps 'LaunchApp'
+    $launchExistDir = Join-Path $apps 'LaunchExist'
+    $launchTargetDir = Join-Path $apps 'LaunchTarget'
+    $launchFailDir = Join-Path $apps 'LaunchFail'
     New-FixtureApp $goodDir 'Good.exe' '1.0.0'
     # An app directory that can host a real running process (used by the
     # "wait for the application to close" tests).
@@ -584,6 +612,20 @@ try {
     New-FixtureApp $trimAppDir 'TrimApp.exe' '7.8.9.4567'
     # Same displayed version, newer build component: must not offer an upgrade.
     New-FixtureApp $sameAppDir 'SameApp.exe' '5.11.3.0'
+    New-FixtureApp $launchAppDir 'LaunchApp.exe' '1.0.0'
+    New-FixtureApp $launchExistDir 'LaunchExist.exe' '1.0.0'
+    New-FixtureApp $launchTargetDir 'LaunchTarget.exe' '1.0.0'
+    New-FixtureApp $launchFailDir 'LaunchFail.exe' '1.0.0'
+    foreach ($launchDir in @($launchAppDir, $launchExistDir, $launchTargetDir, $launchFailDir)) {
+        Set-Content -LiteralPath (Join-Path $launchDir 'portable-launch.exe') -Value 'OLD-LAUNCHER' -Encoding ASCII -NoNewline
+    }
+    # Existing shortcuts that must stop the tool from creating another one:
+    # one matched by the app name, one matched by its target living in the install dir.
+    Set-Content -LiteralPath (Join-Path $desktopDir 'LaunchExist.lnk') -Value 'EXISTING-SHORTCUT' -Encoding ASCII -NoNewline
+    $wshSetup = New-Object -ComObject WScript.Shell
+    $targetSc = $wshSetup.CreateShortcut((Join-Path $desktopDir 'Custom Launcher.lnk'))
+    $targetSc.TargetPath = Join-Path $launchTargetDir 'LaunchTarget.exe'
+    $targetSc.Save()
     # install-stamp.json based version detection (Hermes Desktop style):
     # a locally built app only records the commit; the source repo stamp above it
     # carries displayVersion. A packaged app carries the version in its own stamp.
@@ -614,8 +656,9 @@ try {
     Set-Content -LiteralPath (Join-Path $stage 'resources\app\package.json') `
         -Value '{"name":"fixture","version":"2.0.0"}' -Encoding ASCII -NoNewline
     Set-Content -LiteralPath (Join-Path $stage 'resources\app.asar') -Value 'NEW-ASAR' -Encoding ASCII -NoNewline
-    Set-Content -LiteralPath (Join-Path $stage 'version.dll') -Value 'PAYLOAD-SHIM' -Encoding ASCII -NoNewline
-    Set-Content -LiteralPath (Join-Path $stage 'portable.ini') -Value 'PAYLOAD-INI' -Encoding ASCII -NoNewline
+Set-Content -LiteralPath (Join-Path $stage 'version.dll') -Value 'PAYLOAD-SHIM' -Encoding ASCII -NoNewline
+Set-Content -LiteralPath (Join-Path $stage 'portable.ini') -Value 'PAYLOAD-INI' -Encoding ASCII -NoNewline
+Set-Content -LiteralPath (Join-Path $stage 'portable-launch.exe') -Value 'PAYLOAD-LAUNCHER' -Encoding ASCII -NoNewline
     New-Item -ItemType Directory -Force -Path (Join-Path $stage 'data') | Out-Null
     Set-Content -LiteralPath (Join-Path $stage 'data\leak.txt') -Value 'LEAK' -Encoding ASCII -NoNewline
     $payload = Join-Path $work 'payload.7z'
@@ -736,6 +779,34 @@ try {
         'requireElectron=1'
         'versionSource=static'
         ('downloadUrl=' + $payloadUrl)
+        ''
+        '[software.launchapp]'
+        'name=LaunchApp'
+        ('path1=' + (Join-Path $launchAppDir 'LaunchApp.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        ('downloadUrl=' + $payloadUrl)
+        ''
+        '[software.launchexist]'
+        'name=LaunchExist'
+        ('path1=' + (Join-Path $launchExistDir 'LaunchExist.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        ('downloadUrl=' + $payloadUrl)
+        ''
+        '[software.launchtarget]'
+        'name=LaunchTarget'
+        ('path1=' + (Join-Path $launchTargetDir 'LaunchTarget.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        ('downloadUrl=' + $payloadUrl)
+        ''
+        '[software.launchfail]'
+        'name=LaunchFail'
+        ('path1=' + (Join-Path $launchFailDir 'LaunchFail.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        ('downloadUrl=' + $payloadUrl)
     )
     Write-TextFile $customCfg ($lines -join "`r`n")
 
@@ -748,7 +819,7 @@ try {
     Check ($r.map['CONFIG_MESSAGE'] -match 'no-such-root') 'missing custom detection path reported in CONFIG_MESSAGE'
     Check ($r.map['DETECT_STATUS'] -eq 'partial-failure') ('single failure does not break the list: ' + $r.map['DETECT_STATUS'])
     Check ($r.map['FAILED_COUNT'] -eq '2') ('failed count = 2 (Broken + NoPaths): ' + $r.map['FAILED_COUNT'])
-    Check ((Count-Rows $r.map) -eq 13) ('row count = 13: ' + $r.map['ROW_COUNT'])
+    Check ((Count-Rows $r.map) -eq 17) ('row count = 17: ' + $r.map['ROW_COUNT'])
 
     $row = Get-Row $r.map 'good'
     Check ($null -ne $row) 'good row present'
@@ -887,6 +958,8 @@ try {
     Check ((Get-Content -LiteralPath (Join-Path $goodDir 'portable.ini') -Raw) -eq 'PRESERVE_INI') 'portable.ini preserved'
     Check ((Get-Content -LiteralPath (Join-Path $goodDir 'data\marker.txt') -Raw) -eq 'PRESERVE_DATA') 'data directory preserved'
     Check (-not (Test-Path (Join-Path $goodDir 'data\leak.txt'))) 'payload data directory not copied'
+    Check (-not (Test-Path -LiteralPath (Join-Path $goodDir 'portable-launch.exe'))) 'payload portable-launch.exe is not copied'
+    Check (-not (Test-Path -LiteralPath (Join-Path $desktopDir 'Good.lnk'))) 'app without portable-launch.exe gets no desktop shortcut'
     $backup = Get-ChildItem -LiteralPath (Join-Path $goodDir 'portable-shim-backup') -Directory -ErrorAction SilentlyContinue |
               Select-Object -First 1
     Check ($null -ne $backup) 'backup directory created before overwrite'
@@ -898,6 +971,47 @@ try {
     $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $customCfg, '--offline')
     $row = Get-Row $r.map 'good'
     Check ($null -ne $row -and $row['CURRENT'] -eq '2.0.0') 'list refreshes the current version after upgrade'
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== desktop shortcut for portable-launch.exe =="
+    # ------------------------------------------------------------------
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'launchapp', '--config', $customCfg, '--no-backup')
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('launcher app upgrade succeeds: ' + $r.map['ERROR'])
+    Check ((Get-Content -LiteralPath (Join-Path $launchAppDir 'portable-launch.exe') -Raw) -eq 'OLD-LAUNCHER') `
+        'existing portable-launch.exe is preserved'
+    $lnkPath = Join-Path $desktopDir 'LaunchApp.lnk'
+    Check (Test-Path -LiteralPath $lnkPath) 'desktop shortcut created for portable-launch.exe'
+    if (Test-Path -LiteralPath $lnkPath) {
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc = $wsh.CreateShortcut($lnkPath)
+        Check ($sc.TargetPath -ieq (Join-Path $launchAppDir 'portable-launch.exe')) `
+            ('shortcut targets portable-launch.exe: ' + $sc.TargetPath)
+        Check ($sc.WorkingDirectory -ieq $launchAppDir) ('shortcut working dir is install dir: ' + $sc.WorkingDirectory)
+        Check ($sc.IconLocation -ieq ((Join-Path $launchAppDir 'portable-launch.exe') + ',0')) `
+            ('shortcut icon points at the launcher: ' + $sc.IconLocation)
+    }
+    Check ($r.map['__raw'] -match 'LaunchApp\.lnk') 'upgrade log reports the created shortcut'
+
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'launchexist', '--config', $customCfg, '--no-backup')
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('existing-shortcut app upgrade succeeds: ' + $r.map['ERROR'])
+    Check ((Get-Content -LiteralPath (Join-Path $desktopDir 'LaunchExist.lnk') -Raw) -eq 'EXISTING-SHORTCUT') `
+        'existing shortcut with the app name is left untouched'
+
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'launchtarget', '--config', $customCfg, '--no-backup')
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('install-dir-shortcut app upgrade succeeds: ' + $r.map['ERROR'])
+    Check (-not (Test-Path -LiteralPath (Join-Path $desktopDir 'LaunchTarget.lnk'))) `
+        'existing shortcut targeting the install dir suppresses creation'
+
+    $badDesktop = Join-Path $work 'desktop-file'
+    Set-Content -LiteralPath $badDesktop -Value 'not a directory' -Encoding ASCII -NoNewline
+    $savedDesktop = $env:ELECTRON_BUILDER_CHECKED_DESKTOP_DIR
+    $env:ELECTRON_BUILDER_CHECKED_DESKTOP_DIR = $badDesktop
+    try {
+        $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'launchfail', '--config', $customCfg, '--no-backup')
+    } finally {
+        $env:ELECTRON_BUILDER_CHECKED_DESKTOP_DIR = $savedDesktop
+    }
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('shortcut creation failure does not fail the upgrade: ' + $r.map['ERROR'])
 
     # ------------------------------------------------------------------
     Write-Host "`n== apply failure: installer kept for retry, backup kept, app not corrupted =="
@@ -997,10 +1111,21 @@ try {
     $officialFailDir = Join-Path $work 'apps\OfficialFailApp'
     $officialMissingDir = Join-Path $work 'apps\OfficialMissingApp'
     $officialEnvDir = Join-Path $work 'apps\OfficialEnvApp'
+    $officialDeniedDir = Join-Path $work 'apps\OfficialDeniedApp'
     New-FixtureApp $officialDir 'OfficialApp.exe' '1.0.0'
+    Set-Content -LiteralPath (Join-Path $officialDir 'portable-launch.exe') -Value 'OLD-LAUNCHER' -Encoding ASCII -NoNewline
     New-FixtureApp $officialFailDir 'OfficialFailApp.exe' '1.0.0'
     New-FixtureApp $officialMissingDir 'OfficialMissingApp.exe' '1.0.0'
     New-FixtureApp $officialEnvDir 'OfficialEnvApp.exe' '1.0.0'
+    New-FixtureApp $officialDeniedDir 'OfficialDeniedApp.exe' '1.0.0'
+    # An updater reached through ".." segments (the Hermes entry points from
+    # apps\desktop\release\win-unpacked back up to bin\hermes.exe): the reported path
+    # must be the resolved absolute one, because the error tells the user to run it.
+    $officialRelDir = Join-Path $work 'apps\OfficialRelApp'
+    $officialRelUpdater = Join-Path $officialRelDir 'updater.exe'
+    New-FixtureApp $officialRelDir 'OfficialRelApp.exe' '1.0.0'
+    New-Item -ItemType Directory -Force -Path (Join-Path $officialRelDir 'deep\nested') | Out-Null
+    Copy-Item -LiteralPath $cmdExe -Destination $officialRelUpdater -Force
     $officialCfg = Join-Path $work 'official.ini'
     Write-TextFile $officialCfg (@(
         '[detect]'
@@ -1055,6 +1180,26 @@ try {
         'updaterArgs=/c echo %EBC_TEST_HOME%>pinned.txt'
         'updaterHomeEnv=EBC_TEST_HOME'
         'updaterTimeoutSeconds=60'
+        ''
+        '[software.officialdenied]'
+        'name=OfficialDeniedApp'
+        ('path1=' + (Join-Path $officialDeniedDir 'OfficialDeniedApp.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        'mechanism=official-updater'
+        'updaterPath=updater.exe'
+        'updaterArgs=/c exit 0'
+        'updaterTimeoutSeconds=60'
+        ''
+        '[software.officialrel]'
+        'name=OfficialRelApp'
+        ('path1=' + (Join-Path $officialRelDir 'OfficialRelApp.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        'mechanism=official-updater'
+        'updaterPath=deep\nested\..\..\updater.exe'
+        'updaterArgs=/c exit 0'
+        'updaterTimeoutSeconds=60'
     ) -join "`r`n")
     $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $officialCfg, '--offline')
     Check ($r.map['ROW0_MECHANISM'] -eq 'official-updater') ('official entry reports its mechanism: ' + $r.map['ROW0_MECHANISM'])
@@ -1069,15 +1214,60 @@ try {
     Check ((Get-Content -LiteralPath (Join-Path $officialDir 'OfficialApp.exe') -Raw) -eq 'OLD-EXE-1.0.0') `
         'official path leaves the install directory untouched'
     Check ($r.map['LOG_COUNT'] -match '^\d+$') 'official path logs the updater run'
+    $officialLnk = Join-Path $desktopDir 'OfficialApp.lnk'
+    Check (Test-Path -LiteralPath $officialLnk) 'official updater path also creates the desktop shortcut'
+    if (Test-Path -LiteralPath $officialLnk) {
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc = $wsh.CreateShortcut($officialLnk)
+        Check ($sc.TargetPath -ieq (Join-Path $officialDir 'portable-launch.exe')) `
+            ('official path shortcut targets portable-launch.exe: ' + $sc.TargetPath)
+    }
+
+    # ".." segments are resolved before use, so the reported path is one a user can
+    # paste straight into a terminal (the error hint prints it verbatim).
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'officialrel', '--config', $officialCfg, '--no-backup')
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('relative updater path is resolved and run: ' + $r.map['ERROR'])
+    Check ($r.map['UPDATER_EXE'] -eq $officialRelUpdater) ('relative updater path reports the absolute target: ' + $r.map['UPDATER_EXE'])
+    Check ($r.map['UPDATER_EXE'] -notmatch '\.\.') ('relative updater path keeps no ".." segments: ' + $r.map['UPDATER_EXE'])
 
     $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'officialfail', '--config', $officialCfg, '--no-backup')
     Check ($r.exit -ne 0 -and $r.map['OK'] -eq '0') 'failing official updater fails the upgrade'
     Check ($r.map['ERROR_CODE'] -eq 'updater-failed') ('failing updater error code: ' + $r.map['ERROR_CODE'])
     Check ($r.map['UPDATER_EXIT'] -eq '3') ('failing updater exit code reported: ' + $r.map['UPDATER_EXIT'])
+    # A launcher that dies silently cannot reach its own runtime often enough that the
+    # error must say so and hand back the exact command to run manually.
+    Check ($r.map['ERROR'] -match ([char]0x6CA1 + [char]0x6709 + [char]0x4EFB + [char]0x4F55 + [char]0x8F93 + [char]0x51FA)) `
+        ('silent updater failure explains the empty output: ' + $r.map['ERROR'])
+    Check ($r.map['ERROR'] -match ([char]0x624B + [char]0x52A8 + [char]0x8FD0 + [char]0x884C)) `
+        ('silent updater failure names the manual command: ' + $r.map['ERROR'])
+    Check ($r.map['ERROR'] -match [regex]::Escape($cmdExe)) `
+        ('silent updater failure repeats the updater path: ' + $r.map['ERROR'])
 
     $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'officialmissing', '--config', $officialCfg, '--no-backup')
     Check ($r.map['OK'] -eq '0' -and $r.map['ERROR_CODE'] -eq 'updater-missing') `
         ('missing updater is reported before running anything: ' + $r.map['ERROR_CODE'])
+
+    # An updater file the current account cannot read (created by another account or
+    # by an elevated process) must be reported as a permission problem with a repair
+    # hint, not as an opaque CreateProcess "error code 5".
+    $deniedUpdater = Join-Path $officialDeniedDir 'updater.exe'
+    Copy-Item -LiteralPath $cmdExe -Destination $deniedUpdater -Force
+    $deniedSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+    $denyArg = '*' + $deniedSid + ':(RX)'
+    & icacls $deniedUpdater /deny $denyArg *> $null
+    Check ($LASTEXITCODE -eq 0) 'denied-updater fixture: deny ACE applied'
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'officialdenied', '--config', $officialCfg, '--no-backup')
+    & icacls $deniedUpdater /remove:d ('*' + $deniedSid) *> $null
+    Check ($r.exit -ne 0 -and $r.map['OK'] -eq '0') 'unreadable updater fails the upgrade'
+    Check ($r.map['ERROR_CODE'] -eq 'updater-failed') ('unreadable updater error code: ' + $r.map['ERROR_CODE'])
+    Check ($r.map['UPDATER_EXIT'] -eq '-1') ('unreadable updater never starts: ' + $r.map['UPDATER_EXIT'])
+    Check ($r.map['ERROR'] -match [regex]::Escape($deniedUpdater)) ('unreadable updater is named in the error: ' + $r.map['ERROR'])
+    Check ($r.map['ERROR'] -match ([char]0x62D2 + [char]0x7EDD + [char]0x8BBF + [char]0x95EE)) `
+        ('unreadable updater reports access denied in words: ' + $r.map['ERROR'])
+    Check ($r.map['ERROR'] -match ([char]0x4FEE + [char]0x590D + [char]0x5B89 + [char]0x88C5 + [char]0x76EE + [char]0x5F55 + [char]0x6743 + [char]0x9650)) `
+        ('unreadable updater error carries a repair hint: ' + $r.map['ERROR'])
+    Check ((Get-Content -LiteralPath (Join-Path $officialDeniedDir 'OfficialDeniedApp.exe') -Raw) -eq 'OLD-EXE-1.0.0') `
+        'unreadable updater leaves the install directory untouched'
 
     $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'officialc', '--config', $officialCfg, '--no-backup')
     Check ($r.map['OK'] -eq '0' -and $r.map['ERROR_CODE'] -eq 'system-drive-refused') `
@@ -1091,6 +1281,350 @@ try {
     if (Test-Path -LiteralPath $pinned) {
         $pinnedValue = (Get-Content -LiteralPath $pinned -Raw).Trim()
         Check ($pinnedValue -ieq $officialEnvDir) ('updaterHomeEnv is pinned to the install directory: ' + $pinnedValue)
+    }
+
+    # The built-in hermes entry must NOT pin HERMES_HOME: that variable is the app's
+    # per-user data root (%LOCALAPPDATA%\hermes), not the install directory.  Pinning it
+    # at win-unpacked made the launcher build a second runtime inside the app directory
+    # and refuse to update the real checkout.
+    $softwareSrc = Join-Path $root 'src\software.cpp'
+    Check (Test-Path -LiteralPath $softwareSrc) 'src\software.cpp is available for the catalogue guard'
+    if (Test-Path -LiteralPath $softwareSrc) {
+        $pinnedHermes = Select-String -LiteralPath $softwareSrc -Pattern 'updaterHomeEnv\s*=\s*L"HERMES_HOME"'
+        Check ($null -eq $pinnedHermes) 'the built-in hermes entry does not pin HERMES_HOME'
+    }
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== proxy configuration: CLI override > config file > system =="
+    # ------------------------------------------------------------------
+    $proxyAppDir = Join-Path $apps 'ProxyApp'
+    New-FixtureApp $proxyAppDir 'ProxyApp.exe' '1.0.0'
+    $proxyPort = 0
+    $probe = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $probe.Start()
+    $proxyPort = $probe.LocalEndpoint.Port
+    $probe.Stop()
+
+    function New-ProxyCfg([string]$name, [string[]]$proxyLines) {
+        $path = Join-Path $work $name
+        $all = @(
+            '[detect]'
+            'roots='
+            'discover=0'
+            'catalog=0'
+            ''
+            '[software.proxyapp]'
+            'name=ProxyApp'
+            ('path1=' + (Join-Path $proxyAppDir 'ProxyApp.exe'))
+            'requireElectron=0'
+            'versionSource=json-api'
+            'versionUrl=http://proxy-test.invalid/feed.json'
+            'jsonVersionField=version'
+            'jsonUrlField=url'
+        )
+        if ($proxyLines.Count -gt 0) {
+            $all += ''
+            $all += '[proxy]'
+            $all += $proxyLines
+        }
+        Write-TextFile $path ($all -join "`r`n")
+        return $path
+    }
+
+    $proxyCfgEmpty = New-ProxyCfg 'proxy-none.ini' @()
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--offline')
+    Check ($r.exit -eq 0) 'proxy default: list exits 0'
+    Check ($r.map['PROXY_MODE'] -eq 'system') ('proxy default is system: ' + $r.map['PROXY_MODE'])
+    Check ($r.map['PROXY_SOURCE'] -eq 'system') ('proxy default source is system: ' + $r.map['PROXY_SOURCE'])
+    Check ($r.map['PROXY_SERVER'] -eq '') 'proxy default has no explicit endpoint'
+
+    $proxyCfgHttp = New-ProxyCfg 'proxy-http.ini' @('mode=http', 'host=127.0.0.1', 'port=18080')
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgHttp, '--offline')
+    Check ($r.exit -eq 0) 'proxy http config: list exits 0'
+    Check ($r.map['PROXY_MODE'] -eq 'http') ('proxy http config mode: ' + $r.map['PROXY_MODE'])
+    Check ($r.map['PROXY_SERVER'] -eq '127.0.0.1:18080') ('proxy http config endpoint: ' + $r.map['PROXY_SERVER'])
+    Check ($r.map['PROXY_SOURCE'] -eq 'config') ('proxy http config source: ' + $r.map['PROXY_SOURCE'])
+
+    $proxyCfgSocks = New-ProxyCfg 'proxy-socks.ini' @('mode=socks5', 'host=127.0.0.1', 'port=1080')
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgSocks, '--offline')
+    Check ($r.map['PROXY_MODE'] -eq 'socks5') ('proxy socks5 config mode: ' + $r.map['PROXY_MODE'])
+    Check ($r.map['PROXY_SERVER'] -eq '127.0.0.1:1080') ('proxy socks5 config endpoint: ' + $r.map['PROXY_SERVER'])
+    Check ($r.map['PROXY_SOURCE'] -eq 'config') ('proxy socks5 config source: ' + $r.map['PROXY_SOURCE'])
+
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgHttp, '--offline', '--proxy', 'socks5://127.0.0.1:19999')
+    Check ($r.exit -eq 0) 'CLI proxy overrides config: exits 0'
+    Check ($r.map['PROXY_MODE'] -eq 'socks5') ('CLI override mode: ' + $r.map['PROXY_MODE'])
+    Check ($r.map['PROXY_SERVER'] -eq '127.0.0.1:19999') ('CLI override endpoint: ' + $r.map['PROXY_SERVER'])
+    Check ($r.map['PROXY_SOURCE'] -eq 'cli') ('CLI override source: ' + $r.map['PROXY_SOURCE'])
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgHttp, '--offline', '--proxy', 'http://127.0.0.1:18888')
+    Check ($r.map['PROXY_MODE'] -eq 'http' -and $r.map['PROXY_SERVER'] -eq '127.0.0.1:18888') 'CLI http proxy overrides config'
+
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgHttp, '--offline', '--proxy', 'system')
+    Check ($r.map['PROXY_MODE'] -eq 'system') ('CLI --proxy system restores system proxy: ' + $r.map['PROXY_MODE'])
+    Check ($r.map['PROXY_SOURCE'] -eq 'cli') ('CLI --proxy system source: ' + $r.map['PROXY_SOURCE'])
+    Check ($r.map['PROXY_SERVER'] -eq '') 'CLI --proxy system clears endpoint'
+
+    $proxyCfgBad = New-ProxyCfg 'proxy-bad.ini' @('mode=http', 'host=', 'port=18080')
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgBad, '--offline')
+    Check ($r.exit -eq 0) 'invalid proxy config does not fail the command'
+    Check ($r.map['PROXY_MODE'] -eq 'system') 'invalid proxy config falls back to system'
+    Check ($r.map['CONFIG_MESSAGE'] -match '\[proxy\]') ('invalid proxy config reports a warning: ' + $r.map['CONFIG_MESSAGE'])
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--offline', '--proxy', 'http://')
+    Check ($r.exit -ne 0) 'invalid --proxy fails with non-zero exit'
+    Check ($r.map['ERROR'] -match 'proxy') ('invalid --proxy reports ERROR: ' + $r.map['ERROR'])
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--offline', '--proxy')
+    Check ($r.exit -ne 0) 'missing --proxy value fails with non-zero exit'
+    Check ($r.map['ERROR'] -match 'proxy') ('missing --proxy value reports ERROR: ' + $r.map['ERROR'])
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--offline', '--proxy', 'http://alice@127.0.0.1:18080')
+    Check ($r.exit -ne 0) 'proxy username without password fails with non-zero exit'
+    Check ($r.map['ERROR'] -match 'proxy') ('proxy username without password reports ERROR: ' + $r.map['ERROR'])
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--offline', '--proxy', 'http://:secret@127.0.0.1:18080')
+    Check ($r.exit -ne 0) 'proxy password without username fails with non-zero exit'
+    $proxyCfgBadAuth = New-ProxyCfg 'proxy-bad-auth.ini' @('mode=http', 'host=127.0.0.1', 'port=18080', 'username=alice')
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgBadAuth, '--offline')
+    Check ($r.exit -eq 0) 'invalid proxy credentials config does not fail the command'
+    Check ($r.map['PROXY_MODE'] -eq 'system') 'invalid proxy credentials config falls back to system'
+    Check ($r.map['CONFIG_MESSAGE'] -match '\[proxy\]') ('invalid proxy credentials config reports a warning: ' + $r.map['CONFIG_MESSAGE'])
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--offline', '--proxy', 'http://alice:p%40ss@127.0.0.1:18080')
+    Check ($r.exit -eq 0) ('percent-encoded CLI proxy credentials parse: exit=' + $r.exit)
+    Check ($r.map['PROXY_MODE'] -eq 'http' -and $r.map['PROXY_SERVER'] -eq '127.0.0.1:18080') 'CLI proxy credentials are not exposed in PROXY_SERVER'
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--offline', '--proxy', 'socks5://bob:s3cret@127.0.0.1:1080')
+    Check ($r.exit -eq 0) ('SOCKS5 CLI proxy credentials parse: exit=' + $r.exit)
+    Check ($r.map['PROXY_MODE'] -eq 'socks5' -and $r.map['PROXY_SERVER'] -eq '127.0.0.1:1080') 'SOCKS5 CLI credentials are not exposed in PROXY_SERVER'
+
+    $httpProxyScript = Join-Path $work 'mock-http-proxy.ps1'
+    Write-TextFile $httpProxyScript @'
+param([int]$Port, [string]$RecordFile, [string]$AuthUser = '', [string]$AuthPass = '')
+$expectedAuth = ''
+if ($AuthUser -ne '') {
+    $expectedAuth = 'Basic ' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($AuthUser + ':' + $AuthPass))
+}
+$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
+$listener.Start()
+try {
+    $deadline = (Get-Date).AddSeconds(40)
+    while ((Get-Date) -lt $deadline) {
+        if (-not $listener.Pending()) { Start-Sleep -Milliseconds 40; continue }
+        $client = $listener.AcceptTcpClient()
+        try {
+            $stream = $client.GetStream()
+            $stream.ReadTimeout = 5000
+            $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::ASCII)
+            $line = $reader.ReadLine()
+            if ($line) {
+                Add-Content -LiteralPath $RecordFile -Value $line -Encoding ASCII
+                $authHeader = ''
+                while ($true) {
+                    $h = $reader.ReadLine()
+                    if ($null -eq $h -or $h -eq '') { break }
+                    if ($h -like 'Proxy-Authorization:*') { $authHeader = $h.Substring(20).Trim() }
+                }
+                if ($expectedAuth -ne '' -and $authHeader -cne $expectedAuth) {
+                    Add-Content -LiteralPath $RecordFile -Value ('AUTH-FAIL ' + $authHeader) -Encoding ASCII
+                    $head407 = "HTTP/1.1 407 Proxy Authentication Required`r`nProxy-Authenticate: Basic realm=`"mock`"`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+                    $hb407 = [System.Text.Encoding]::ASCII.GetBytes($head407)
+                    $stream.Write($hb407, 0, $hb407.Length)
+                    $stream.Flush()
+                    continue
+                }
+                if ($expectedAuth -ne '') { Add-Content -LiteralPath $RecordFile -Value 'AUTH-OK' -Encoding ASCII }
+                $body = '{"version":"9.9.9","url":"http://127.0.0.1:1/nope.exe"}'
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+                $head = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: $($bytes.Length)`r`nConnection: close`r`n`r`n"
+                $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
+                $stream.Write($hb, 0, $hb.Length)
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush()
+            }
+        } catch {} finally { $client.Close() }
+    }
+} finally { $listener.Stop() }
+'@
+    $httpRecord = Join-Path $work 'proxy-http-requests.txt'
+    $httpProc = Start-Process -FilePath 'powershell.exe' -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $httpProxyScript,
+        '-Port', $proxyPort, '-RecordFile', $httpRecord)
+    try {
+        Start-Sleep -Milliseconds 800
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--proxy', ('http://127.0.0.1:' + $proxyPort))
+        Check ($r.exit -eq 0) ('HTTP proxy request succeeds: exit=' + $r.exit)
+        $prow = Get-Row $r.map 'proxyapp'
+        Check ($null -ne $prow -and $prow['LATEST'] -eq '9.9.9') ('HTTP proxy response used for version feed: ' + $(if ($prow) { $prow['LATEST'] } else { 'no row' }))
+        $seen = if (Test-Path $httpRecord) { Get-Content -LiteralPath $httpRecord -Raw } else { '' }
+        Check ($seen -match 'proxy-test\.invalid/feed\.json') ('HTTP proxy received the feed request: ' + $seen.Trim())
+    } finally {
+        if ($httpProc -and -not $httpProc.HasExited) { Stop-Process -Id $httpProc.Id -Force -ErrorAction SilentlyContinue }
+    }
+
+    $authHttpPort = 0
+    $probeAuth = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $probeAuth.Start()
+    $authHttpPort = $probeAuth.LocalEndpoint.Port
+    $probeAuth.Stop()
+    $authHttpRecord = Join-Path $work 'proxy-http-auth-requests.txt'
+    $authHttpProc = Start-Process -FilePath 'powershell.exe' -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $httpProxyScript,
+        '-Port', $authHttpPort, '-RecordFile', $authHttpRecord, '-AuthUser', 'alice', '-AuthPass', 'secret')
+    try {
+        Start-Sleep -Milliseconds 800
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--proxy', ('http://alice:secret@127.0.0.1:' + $authHttpPort))
+        Check ($r.exit -eq 0) ('authenticated HTTP proxy request succeeds: exit=' + $r.exit)
+        $arow = Get-Row $r.map 'proxyapp'
+        Check ($null -ne $arow -and $arow['LATEST'] -eq '9.9.9') ('authenticated HTTP proxy feed response: ' + $(if ($arow) { $arow['LATEST'] } else { 'no row' }))
+        $aseen = if (Test-Path $authHttpRecord) { Get-Content -LiteralPath $authHttpRecord -Raw } else { '' }
+        Check ($aseen -match 'AUTH-OK') ('HTTP proxy received valid Basic credentials: ' + $aseen.Trim())
+        $authCfg = New-ProxyCfg 'proxy-http-auth.ini' @('mode=http', 'host=127.0.0.1', ('port=' + $authHttpPort), 'username=alice', 'password=secret')
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $authCfg)
+        Check ($r.exit -eq 0) 'HTTP proxy credentials from config succeed'
+        $crow = Get-Row $r.map 'proxyapp'
+        Check ($null -ne $crow -and $crow['LATEST'] -eq '9.9.9') 'HTTP proxy config credentials are applied to requests'
+        Check ($r.map['PROXY_SERVER'] -eq ('127.0.0.1:' + $authHttpPort)) 'HTTP proxy config hides credentials from PROXY_SERVER'
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--proxy', ('http://alice:wrong@127.0.0.1:' + $authHttpPort))
+        $wrow = Get-Row $r.map 'proxyapp'
+        Check ($r.exit -eq 0 -and ($null -eq $wrow -or $wrow['LATEST'] -ne '9.9.9')) 'wrong HTTP proxy password is rejected by the proxy'
+    } finally {
+        if ($authHttpProc -and -not $authHttpProc.HasExited) { Stop-Process -Id $authHttpProc.Id -Force -ErrorAction SilentlyContinue }
+    }
+
+    $socksScript = Join-Path $work 'mock-socks-proxy.ps1'
+    Write-TextFile $socksScript @'
+param([int]$Port, [string]$RecordFile, [string]$AuthUser = '', [string]$AuthPass = '')
+function Read-Exact($stream, [int]$count) {
+    $buf = New-Object byte[] $count
+    $off = 0
+    while ($off -lt $count) {
+        $n = $stream.Read($buf, $off, $count - $off)
+        if ($n -le 0) { return $null }
+        $off += $n
+    }
+    return $buf
+}
+$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
+$listener.Start()
+try {
+    $deadline = (Get-Date).AddSeconds(40)
+    while ((Get-Date) -lt $deadline) {
+        if (-not $listener.Pending()) { Start-Sleep -Milliseconds 40; continue }
+        $client = $listener.AcceptTcpClient()
+        try {
+            $stream = $client.GetStream()
+            $stream.ReadTimeout = 5000
+            $h = Read-Exact $stream 2
+            if ($null -eq $h -or $h[0] -ne 5) { continue }
+            $methods = Read-Exact $stream ([int]$h[1])
+            if ($null -eq $methods) { continue }
+            if ($AuthUser -ne '') {
+                $offersUserPass = $false
+                foreach ($m in $methods) { if ([int]$m -eq 2) { $offersUserPass = $true } }
+                if (-not $offersUserPass) {
+                    $stream.Write([byte[]]@(5, 255), 0, 2)
+                    continue
+                }
+                $stream.Write([byte[]]@(5, 2), 0, 2)
+                $sub = Read-Exact $stream 2
+                if ($null -eq $sub -or $sub[0] -ne 1) { continue }
+                $ulen = [int]$sub[1]
+                $unameBytes = Read-Exact $stream $ulen
+                $plenBytes = Read-Exact $stream 1
+                if ($null -eq $unameBytes -or $null -eq $plenBytes) { continue }
+                $passBytes = Read-Exact $stream ([int]$plenBytes[0])
+                if ($null -eq $passBytes) { continue }
+                $uname = [System.Text.Encoding]::ASCII.GetString($unameBytes)
+                $passwd = [System.Text.Encoding]::ASCII.GetString($passBytes)
+                if ($uname -cne $AuthUser -or $passwd -cne $AuthPass) {
+                    Add-Content -LiteralPath $RecordFile -Value 'SOCKS-AUTH-FAIL' -Encoding ASCII
+                    $stream.Write([byte[]]@(1, 1), 0, 2)
+                    continue
+                }
+                Add-Content -LiteralPath $RecordFile -Value 'SOCKS-AUTH-OK' -Encoding ASCII
+                $stream.Write([byte[]]@(1, 0), 0, 2)
+            } else {
+                $stream.Write([byte[]]@(5, 0), 0, 2)
+            }
+            $req = Read-Exact $stream 4
+            if ($null -eq $req -or $req[1] -ne 1) { continue }
+            $atyp = [int]$req[3]
+            $hostText = ''
+            if ($atyp -eq 1) {
+                $ip = Read-Exact $stream 4
+                $hostText = (($ip | ForEach-Object { $_.ToString() }) -join '.')
+            } elseif ($atyp -eq 3) {
+                $ln = Read-Exact $stream 1
+                $nameBytes = Read-Exact $stream ([int]$ln[0])
+                $hostText = [System.Text.Encoding]::ASCII.GetString($nameBytes)
+            } elseif ($atyp -eq 4) {
+                $ip6 = Read-Exact $stream 16
+                $hostText = 'ipv6'
+            } else { continue }
+            $portBytes = Read-Exact $stream 2
+            $targetPort = ([int]$portBytes[0] * 256) + [int]$portBytes[1]
+            Add-Content -LiteralPath $RecordFile -Value ("$hostText`:$targetPort") -Encoding ASCII
+            $stream.Write([byte[]]@(5, 0, 0, 1, 127, 0, 0, 1), 0, 8)
+            $stream.Write([byte[]]@(0, 0), 0, 2)
+            $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::ASCII)
+            $line = $reader.ReadLine()
+            if ($line) {
+                Add-Content -LiteralPath $RecordFile -Value $line -Encoding ASCII
+                while ($true) {
+                    $hl = $reader.ReadLine()
+                    if ($null -eq $hl -or $hl -eq '') { break }
+                }
+                $body = '{"version":"8.8.8","url":"http://127.0.0.1:1/nope.exe"}'
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+                $head = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: $($bytes.Length)`r`nConnection: close`r`n`r`n"
+                $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
+                $stream.Write($hb, 0, $hb.Length)
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush()
+            }
+        } catch {} finally { $client.Close() }
+    }
+} finally { $listener.Stop() }
+'@
+    $socksPort = 0
+    $probe2 = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $probe2.Start()
+    $socksPort = $probe2.LocalEndpoint.Port
+    $probe2.Stop()
+    $socksRecord = Join-Path $work 'proxy-socks-requests.txt'
+    $socksProc = Start-Process -FilePath 'powershell.exe' -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $socksScript,
+        '-Port', $socksPort, '-RecordFile', $socksRecord)
+    try {
+        Start-Sleep -Milliseconds 800
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--proxy', ('socks5://127.0.0.1:' + $socksPort))
+        Check ($r.exit -eq 0) ('SOCKS5 proxy request succeeds: exit=' + $r.exit)
+        $srow = Get-Row $r.map 'proxyapp'
+        Check ($null -ne $srow -and $srow['LATEST'] -eq '8.8.8') ('SOCKS5 proxy response used for version feed: ' + $(if ($srow) { $srow['LATEST'] } else { 'no row' }))
+        $sseen = if (Test-Path $socksRecord) { Get-Content -LiteralPath $socksRecord -Raw } else { '' }
+        Check ($sseen -match 'proxy-test\.invalid:80') ('SOCKS5 CONNECT targeted the feed host: ' + $sseen.Trim())
+        Check ($sseen -match 'GET /feed\.json HTTP/1\.1') 'SOCKS5 tunnel carried the HTTP request (origin form inside the tunnel)'
+    } finally {
+        if ($socksProc -and -not $socksProc.HasExited) { Stop-Process -Id $socksProc.Id -Force -ErrorAction SilentlyContinue }
+    }
+
+    $authSocksPort = 0
+    $probeAuth2 = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $probeAuth2.Start()
+    $authSocksPort = $probeAuth2.LocalEndpoint.Port
+    $probeAuth2.Stop()
+    $authSocksRecord = Join-Path $work 'proxy-socks-auth-requests.txt'
+    $authSocksProc = Start-Process -FilePath 'powershell.exe' -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $socksScript,
+        '-Port', $authSocksPort, '-RecordFile', $authSocksRecord, '-AuthUser', 'bob', '-AuthPass', 's3cret')
+    try {
+        Start-Sleep -Milliseconds 800
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--proxy', ('socks5://bob:s3cret@127.0.0.1:' + $authSocksPort))
+        Check ($r.exit -eq 0) ('authenticated SOCKS5 proxy request succeeds: exit=' + $r.exit)
+        $asrow = Get-Row $r.map 'proxyapp'
+        Check ($null -ne $asrow -and $asrow['LATEST'] -eq '8.8.8') ('authenticated SOCKS5 proxy feed response: ' + $(if ($asrow) { $asrow['LATEST'] } else { 'no row' }))
+        $asseen = if (Test-Path $authSocksRecord) { Get-Content -LiteralPath $authSocksRecord -Raw } else { '' }
+        Check ($asseen -match 'SOCKS-AUTH-OK') ('SOCKS5 proxy completed username/password sub-negotiation: ' + $asseen.Trim())
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--proxy', ('socks5://bob:wrong@127.0.0.1:' + $authSocksPort))
+        $wsrow = Get-Row $r.map 'proxyapp'
+        Check ($r.exit -eq 0 -and ($null -eq $wsrow -or $wsrow['LATEST'] -ne '8.8.8')) 'wrong SOCKS5 password is rejected by the proxy'
+    } finally {
+        if ($authSocksProc -and -not $authSocksProc.HasExited) { Stop-Process -Id $authSocksProc.Id -Force -ErrorAction SilentlyContinue }
     }
 
     # ------------------------------------------------------------------
@@ -1187,14 +1721,20 @@ try {
     Check (Test-Path $recordPath) 'activation.record is written for a versioned layout'
     if (Test-Path $recordPath) {
         $record = @(Get-Content -LiteralPath $recordPath)
-        Check ($record.Count -ge 5 -and $record[0] -eq 'WB-ACTIVATION-1') ('activation.record magic: ' + $record[0])
+        Check ($record.Count -eq 6 -and $record[0] -eq 'WB-ACTIVATION-1') ('activation.record magic: ' + $record[0])
         Check ($record[1] -eq '1') ('first activation uses revision 1: ' + $record[1])
         Check ($record[2] -eq 'healthy') ('activation state is healthy: ' + $record[2])
         Check ($record[3] -eq '9.9.9') ('activation points at the staged version: ' + $record[3])
-        Check ($record[4] -eq '-') ('first activation has no previous version: ' + $record[4])
+        Check ($record[4] -eq '-') ('healthy record line 5 is the empty pending slot: ' + $record[4])
+        Check ($record[5] -eq '0') ('healthy record line 6 is zero failed attempts: ' + $record[5])
     }
+    $bytes1 = [IO.File]::ReadAllBytes($recordPath)
+    Check ([Text.Encoding]::ASCII.GetString($bytes1) -eq "WB-ACTIVATION-1`n1`nhealthy`n9.9.9`n-`n0`n") 'activation.record is exactly six LF-terminated lines'
+    Check ($bytes1[0] -ne 0xEF -and $bytes1[$bytes1.Length - 1] -eq 0x0A) 'activation.record has no BOM and ends with LF'
 
-    # A second version bumps the revision and records the superseded version.
+    # A second version bumps the revision.  Line 5 must stay "-": WorkBuddy 5.13.1's
+    # launcher validator requires exactly "-" in a healthy record; writing the old
+    # version there made the app refuse to start with "cannot start safely".
     $feedUrl2 = Join-Path $work 'vl-feed-2.json'
     $vlUrl2 = New-VersionedPayload '9.9.10'
     Write-TextFile $feedUrl2 ('{"version":"9.9.10","url":"' + $vlUrl2 + '"}')
@@ -1203,10 +1743,85 @@ try {
     Check ($r.map['OK'] -eq '1') ('second versioned upgrade succeeds: ' + $r.map['ERROR'])
     if (Test-Path $recordPath) {
         $record = @(Get-Content -LiteralPath $recordPath)
+        Check ($record.Count -eq 6) ('second activation writes exactly six lines: ' + $record.Count)
         Check ($record[1] -eq '2') ('second activation increments the revision: ' + $record[1])
         Check ($record[3] -eq '9.9.10') ('second activation points at the new version: ' + $record[3])
-        Check ($record[4] -eq '9.9.9') ('second activation records the previous version: ' + $record[4])
+        Check ($record[4] -eq '-') ('second activation keeps the pending slot empty: ' + $record[4])
+        Check ($record[5] -eq '0') ('second activation keeps zero failed attempts: ' + $record[5])
     }
+    Check ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($recordPath)) -eq "WB-ACTIVATION-1`n2`nhealthy`n9.9.10`n-`n0`n") 'second activation record bytes match the canonical format'
+
+    # --- record repair and strict validation --------------------------------
+    # A record damaged by the old tool (old version in line 5) is healed on the
+    # next activation; its numeric revision counter is preserved.
+    [IO.File]::WriteAllText($recordPath, "WB-ACTIVATION-1`n5`nhealthy`n9.9.10`n9.9.9`n0`n", [Text.Encoding]::ASCII)
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'versioned', '--config', $vlCfg2, '--no-backup')
+    Check ($r.map['OK'] -eq '1') ('damaged record upgrade succeeds: ' + $r.map['ERROR'])
+    Check ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($recordPath)) -eq "WB-ACTIVATION-1`n6`nhealthy`n9.9.10`n-`n0`n") 'damaged healthy record is rewritten canonically with preserved revision'
+
+    # A canonical record for the active version is left byte-for-byte untouched
+    # (re-running the same upgrade must not bump the revision).
+    $same = "WB-ACTIVATION-1`n42`nhealthy`n9.9.10`n-`n0`n"
+    [IO.File]::WriteAllBytes($recordPath, [Text.Encoding]::ASCII.GetBytes($same))
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'versioned', '--config', $vlCfg2, '--no-backup')
+    Check ($r.map['OK'] -eq '1') ('same-version upgrade succeeds: ' + $r.map['ERROR'])
+    Check ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($recordPath)) -eq $same) 'valid record is not rewritten and revision is not bumped'
+    Check (-not (Test-Path (Join-Path $vlAppDir 'activation.record.ebc-tmp'))) 'no temporary activation record is left behind'
+
+    # Every non-canonical edge case is treated as invalid and rewritten.  A
+    # structurally valid revision is preserved (and incremented); malformed
+    # structure or revision restarts at 1.
+    $badRecords = @(
+        @{ name = 'missing trailing newline'; text = "WB-ACTIVATION-1`n7`nhealthy`n9.9.10`n-`n0"; rev = 1 },
+        @{ name = 'CRLF line endings'; text = "WB-ACTIVATION-1`r`n7`r`nhealthy`r`n9.9.10`r`n-`r`n0`r`n"; rev = 1 },
+        @{ name = 'extra trailing blank line'; text = "WB-ACTIVATION-1`n7`nhealthy`n9.9.10`n-`n0`n`n"; rev = 1 },
+        @{ name = 'non-numeric revision'; text = "WB-ACTIVATION-1`nabc`nhealthy`n9.9.10`n-`n0`n"; rev = 1 },
+        @{ name = 'overflowing revision'; text = "WB-ACTIVATION-1`n99999999999999999999`nhealthy`n9.9.10`n-`n0`n"; rev = 1 },
+        @{ name = 'negative revision'; text = "WB-ACTIVATION-1`n-5`nhealthy`n9.9.10`n-`n0`n"; rev = 1 },
+        @{ name = 'too large revision'; text = "WB-ACTIVATION-1`n4294967295`nhealthy`n9.9.10`n-`n0`n"; rev = 1 },
+        @{ name = 'pending state'; text = "WB-ACTIVATION-1`n10`npending`n9.9.10`n9.9.9`n0`n"; rev = 11 },
+        @{ name = 'non-zero attempt counter'; text = "WB-ACTIVATION-1`n11`nhealthy`n9.9.10`n-`n1`n"; rev = 12 }
+    )
+    foreach ($case in $badRecords) {
+        [IO.File]::WriteAllText($recordPath, $case.text, [Text.Encoding]::ASCII)
+        $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'versioned', '--config', $vlCfg2, '--no-backup')
+        Check ($r.map['OK'] -eq '1') ('upgrade with ' + $case.name + ' succeeds: ' + $r.map['ERROR'])
+        $expected = "WB-ACTIVATION-1`n$($case.rev)`nhealthy`n9.9.10`n-`n0`n"
+        Check ([IO.File]::ReadAllText($recordPath) -eq $expected) ('record with ' + $case.name + ' is rewritten canonically')
+    }
+
+    # The record version comes from the extracted payload first: even if an older
+    # version directory in the target has a newer marker mtime, the new version wins.
+    $vlUrl3 = New-VersionedPayload '9.9.11'
+    $feedUrl3 = Join-Path $work 'vl-feed-3.json'
+    Write-TextFile $feedUrl3 ('{"version":"9.9.11","url":"' + $vlUrl3 + '"}')
+    $vlCfg3 = New-VersionedConfig ('file:///' + ($feedUrl3 -replace '\\', '/'))
+    [IO.File]::WriteAllText($recordPath, "WB-ACTIVATION-1`n20`nhealthy`n9.9.10`n-`n0`n", [Text.Encoding]::ASCII)
+    $oldMarker = Join-Path $vlAppDir 'versions\9.9.9\.versioned-layout-complete.json'
+    if (Test-Path -LiteralPath $oldMarker) { (Get-Item -LiteralPath $oldMarker).LastWriteTime = (Get-Date).AddDays(2) }
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'versioned', '--config', $vlCfg3, '--no-backup')
+    Check ($r.map['OK'] -eq '1') ('third versioned upgrade succeeds: ' + $r.map['ERROR'])
+    Check ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($recordPath)) -eq "WB-ACTIVATION-1`n21`nhealthy`n9.9.11`n-`n0`n") 'activation uses the version from the extracted payload'
+
+    # If activation.record cannot be replaced, the upgrade must fail instead of
+    # reporting success.  A directory in its place makes MoveFileExW fail without
+    # requiring any particular permissions.
+    Remove-Item -LiteralPath $recordPath -Force
+    New-Item -ItemType Directory -Path $recordPath | Out-Null
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'versioned', '--config', $vlCfg3, '--no-backup')
+    Check ($r.exit -ne 0 -and $r.map['OK'] -eq '0') 'unwritable activation record fails the upgrade'
+    Check ($r.map['ERROR_CODE'] -eq 'apply-failed') ('activation failure error code: ' + $r.map['ERROR_CODE'])
+    Check ($r.map['ERROR'] -match 'activation\.record') ('activation failure names the record: ' + $r.map['ERROR'])
+    Check (Test-Path -LiteralPath $recordPath -PathType Container) 'failed activation write leaves the existing path untouched'
+    Check (-not (Test-Path (Join-Path $vlAppDir 'activation.record.ebc-tmp'))) 'failed activation write deletes the temporary record'
+    Check ($r.map['INSTALLER_KEPT'] -eq '1') 'activation failure keeps the installer for retry'
+    $failedInstaller = $r.map['TEMP_FILE']
+    Remove-Item -LiteralPath $recordPath -Recurse -Force
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'versioned', '--config', $vlCfg3, '--no-backup', '--installer', $failedInstaller)
+    Check ($r.map['OK'] -eq '1') ('upgrade succeeds after the activation path is fixed: ' + $r.map['ERROR'])
+    Check ($r.map['REUSED_DOWNLOAD'] -eq '1') 'retry after the activation failure reuses the kept installer'
+    Check ($r.map['TEMP_EXISTS'] -eq '0') 'installer deleted after the activation retry succeeded'
+    Check ([IO.File]::ReadAllText($recordPath) -eq "WB-ACTIVATION-1`n1`nhealthy`n9.9.11`n-`n0`n") 'recovery writes a canonical activation record'
     Check (-not (Test-Path (Join-Path $goodDir 'activation.record'))) 'flat payloads do not get an activation record'
 
     # ------------------------------------------------------------------
@@ -1557,8 +2172,14 @@ public static class EbcWin {
         }
         Check $upgraded 'GUI upgrade applies the payload to the fixture directory'
         if ($upgraded) {
-            Start-Sleep -Milliseconds 700
-            $statusText = [EbcWin]::WindowTextById($mainHwnd, 2007)
+            # The status line is written after the row's version is re-detected, so poll
+            # for it instead of trusting one fixed sleep (a loaded machine misses it).
+            $statusText = ''
+            for ($i = 0; $i -lt 60; $i++) {
+                Start-Sleep -Milliseconds 100
+                $statusText = [EbcWin]::WindowTextById($mainHwnd, 2007)
+                if ($statusText -match '2\.0\.0') { break }
+            }
             Check ($statusText -match '2\.0\.0') ('GUI status shows the refreshed current version (' + $statusText + ')')
             Check ([EbcWin]::ItemCount($list) -eq 1) 'row remains listed after the upgrade'
         }
@@ -1640,9 +2261,17 @@ public static class EbcWin {
         if ($row) {
             Check ($row['LATEST_STATE'] -eq 'known') ('WorkBuddy latest from JSON feed: ' + $row['LATEST'])
             Check ($row['LATEST'] -match '^\d+\.\d+\.\d+$') 'WorkBuddy latest displays only three components'
-            Check ($row['BUTTON'] -eq 'up-to-date') `
-                ('WorkBuddy same displayed version is not upgradable: ' + $row['BUTTON'])
-            Check ($row['STATUS'] -eq 'up-to-date') ('WorkBuddy status column: ' + $row['STATUS'])
+            # The official feed moves over time, so the expected action follows the
+            # displayed versions instead of assuming the host install is current
+            # (the same-version rule itself is covered by the offline fixture).
+            Check ($row['CURRENT_STATE'] -eq 'known') ('WorkBuddy current version is shown: ' + $row['CURRENT'])
+            if ($row['CURRENT_STATE'] -eq 'known') {
+                $expected = 'up-to-date'
+                if ((Compare-DottedVersion $row['LATEST'] $row['CURRENT']) -gt 0) { $expected = 'upgrade' }
+                Check ($row['BUTTON'] -eq $expected) `
+                    ('WorkBuddy action matches its displayed versions (' + $row['CURRENT'] + ' vs ' + $row['LATEST'] + '): ' + $row['BUTTON'])
+                Check ($row['STATUS'] -eq $expected) ('WorkBuddy status column: ' + $row['STATUS'])
+            }
         }
         $row = Get-Row $r.map 'qoder'
         if ($row) {
@@ -1671,6 +2300,11 @@ public static class EbcWin {
 finally {
     $env:TEMP = $oldTemp
     $env:TMP = $oldTmp
+    if ($null -eq $oldDesktopDir) {
+        Remove-Item Env:ELECTRON_BUILDER_CHECKED_DESKTOP_DIR -ErrorAction SilentlyContinue
+    } else {
+        $env:ELECTRON_BUILDER_CHECKED_DESKTOP_DIR = $oldDesktopDir
+    }
     if ($KeepWork) {
         Write-Host "`n(fixtures kept in $work)"
     } elseif (Test-Path $work) {

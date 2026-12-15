@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cwctype>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,7 @@ HWND g_progress = nullptr;
 HWND g_hint = nullptr;
 HWND g_btnRefresh = nullptr;
 HWND g_btnPaths = nullptr;
+HWND g_btnProxy = nullptr;          // 代理设置对话框（界面设置仅本次运行有效）
 HWND g_chkShowIgnored = nullptr;
 HWND g_chkAutoBackup = nullptr;   // 自动备份老版本（默认不勾选=直接覆盖不备份）
 HFONT g_font = nullptr;
@@ -50,6 +52,10 @@ std::wstring g_message;
 std::wstring g_configMessage;
 ConfigLoadStatus g_configStatus = ConfigLoadStatus::Defaults;
 std::wstring g_configPath;                       // empty = built-in catalogue (no file)
+// Explicit proxy chosen in the UI for this run only.  It overrides both the
+// read-only --config [proxy] section and the Windows system proxy.
+bool g_proxyOverrideActive = false;
+HttpProxyConfig g_proxyOverrideConfig;
 std::vector<std::wstring> g_sessionRoots;        // session-only custom detection roots
 int g_sessionRecursive = -1;                     // -1 = follow the configuration, else 0/1
 
@@ -81,6 +87,8 @@ struct DetectThreadArg {
     std::vector<std::wstring> ignored;      // session-only ignore list
     std::vector<std::wstring> customRoots;  // session-only detection roots
     int recursiveRoots = -1;                // -1 = keep the configuration's setting
+    bool proxyOverrideActive = false;       // explicit UI proxy (session only)
+    HttpProxyConfig proxyOverrideConfig;
     HWND win = nullptr;
 };
 
@@ -264,10 +272,17 @@ void SetProgressMode(bool marquee, int percent) {
     }
 }
 
+HttpProxyConfig EffectiveProxyConfig() {
+    if (g_proxyOverrideActive) return g_proxyOverrideConfig;
+    if (g_config.proxyConfigured) return g_config.proxy;
+    return HttpProxyConfig();
+}
+
 void UpdateToolbar() {
     bool busy = g_detecting.load() || g_activeUpgrades.load() > 0;
     if (g_btnRefresh) EnableWindow(g_btnRefresh, !busy);
     if (g_btnPaths) EnableWindow(g_btnPaths, !busy);
+    if (g_btnProxy) EnableWindow(g_btnProxy, !busy);
     if (g_chkShowIgnored) EnableWindow(g_chkShowIgnored, !busy);
     if (g_chkAutoBackup) EnableWindow(g_chkAutoBackup, !busy);
 }
@@ -483,6 +498,20 @@ DWORD WINAPI DetectThreadProc(LPVOID param) {
         if (!root.empty()) cfg.customRoots.push_back(root);
     }
     if (arg->recursiveRoots >= 0) cfg.recursiveCustomRoots = arg->recursiveRoots != 0;
+    HttpProxyConfig effectiveProxy;
+    std::wstring proxySource;
+    if (arg->proxyOverrideActive) {
+        effectiveProxy = arg->proxyOverrideConfig;
+        proxySource = L"（界面设置，仅本次运行有效）";
+    } else if (cfg.proxyConfigured) {
+        effectiveProxy = cfg.proxy;
+        proxySource = L"（配置文件 [proxy]）";
+    } else {
+        effectiveProxy = HttpProxyConfig();
+        proxySource = L"（默认）";
+    }
+    HttpSetProxyConfig(effectiveProxy);
+    if (log) log(L"网络代理: " + HttpProxyDescribe(effectiveProxy) + proxySource);
     snap->config = cfg;
     snap->configPath = cfg.configPath;
     snap->configStatus = cfg.status;
@@ -551,6 +580,8 @@ void StartDetection() {
     arg->ignored = g_ignored;
     arg->customRoots = g_sessionRoots;
     arg->recursiveRoots = g_sessionRecursive;
+    arg->proxyOverrideActive = g_proxyOverrideActive;
+    arg->proxyOverrideConfig = g_proxyOverrideConfig;
     arg->win = g_win;
     HANDLE th = CreateThread(nullptr, 0, DetectThreadProc, arg, 0, nullptr);
     if (th) {
@@ -685,6 +716,7 @@ void StartUpgrade(int index) {
     UpgradeThreadArg* arg = new UpgradeThreadArg();
     arg->req = req;
     arg->win = g_win;
+    HttpSetProxyConfig(EffectiveProxyConfig());
     HANDLE th = CreateThread(nullptr, 0, UpgradeThreadProc, arg, 0, nullptr);
     if (th) {
         CloseHandle(th);
@@ -892,6 +924,272 @@ void EditCustomPaths() {
 }
 
 // ===========================================================================
+// proxy settings dialog (programmatic, session-only override)
+// ===========================================================================
+struct ProxyDialogState {
+    HWND win = nullptr;
+    HWND radioSystem = nullptr;
+    HWND radioHttp = nullptr;
+    HWND radioSocks = nullptr;
+    HWND editHost = nullptr;
+    HWND editPort = nullptr;
+    HWND editUser = nullptr;
+    HWND editPass = nullptr;
+    HWND labelHost = nullptr;
+    HWND labelPort = nullptr;
+    HWND labelUser = nullptr;
+    HWND labelPass = nullptr;
+    bool done = false;
+    bool accepted = false;
+    HttpProxyConfig initial;
+    HttpProxyConfig result;
+};
+
+std::wstring TrimUiText(const std::wstring& text) {
+    size_t a = 0;
+    size_t b = text.size();
+    while (a < b && iswspace(text[a])) ++a;
+    while (b > a && iswspace(text[b - 1])) --b;
+    return text.substr(a, b - a);
+}
+
+void UpdateProxyDialogInputs(ProxyDialogState* state) {
+    if (!state) return;
+    bool manual = SendMessageW(state->radioSystem, BM_GETCHECK, 0, 0) != BST_CHECKED;
+    if (state->editHost) EnableWindow(state->editHost, manual);
+    if (state->editPort) EnableWindow(state->editPort, manual);
+    if (state->editUser) EnableWindow(state->editUser, manual);
+    if (state->editPass) EnableWindow(state->editPass, manual);
+    if (state->labelHost) EnableWindow(state->labelHost, manual);
+    if (state->labelPort) EnableWindow(state->labelPort, manual);
+    if (state->labelUser) EnableWindow(state->labelUser, manual);
+    if (state->labelPass) EnableWindow(state->labelPass, manual);
+}
+
+LRESULT CALLBACK ProxyDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    ProxyDialogState* state = (ProxyDialogState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        CREATESTRUCTW* cs = (CREATESTRUCTW*)lp;
+        state = (ProxyDialogState*)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)state);
+        state->radioSystem = CreateWindowExW(
+            0, L"BUTTON", L"使用系统代理（默认）",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP, 12, 12, 496, 22,
+            hwnd, (HMENU)(INT_PTR)IDC_SW_PROXY_SYSTEM, g_inst, nullptr);
+        state->radioHttp = CreateWindowExW(
+            0, L"BUTTON", L"手动指定 HTTP 代理（支持 HTTPS 隧道）",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 12, 38, 496, 22, hwnd,
+            (HMENU)(INT_PTR)IDC_SW_PROXY_HTTP, g_inst, nullptr);
+        state->radioSocks = CreateWindowExW(
+            0, L"BUTTON", L"手动指定 SOCKS5 代理",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 12, 64, 496, 22, hwnd,
+            (HMENU)(INT_PTR)IDC_SW_PROXY_SOCKS, g_inst, nullptr);
+        state->labelHost = CreateWindowExW(0, L"STATIC", L"代理服务器地址：",
+                                           WS_CHILD | WS_VISIBLE | SS_LEFT, 28, 98, 120, 20, hwnd,
+                                           nullptr, g_inst, nullptr);
+        state->editHost = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 150, 95,
+                                          220, 24, hwnd, (HMENU)(INT_PTR)IDC_SW_PROXY_HOST, g_inst,
+                                          nullptr);
+        state->labelPort = CreateWindowExW(0, L"STATIC", L"端口：", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                           382, 98, 48, 20, hwnd, nullptr, g_inst, nullptr);
+        state->editPort = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
+                                              ES_NUMBER,
+                                          432, 95, 76, 24, hwnd, (HMENU)(INT_PTR)IDC_SW_PROXY_PORT,
+                                          g_inst, nullptr);
+        state->labelUser = CreateWindowExW(0, L"STATIC", L"代理用户名（可选）：",
+                                           WS_CHILD | WS_VISIBLE | SS_LEFT, 28, 134, 120, 20, hwnd,
+                                           nullptr, g_inst, nullptr);
+        state->editUser = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 150, 131,
+                                          220, 24, hwnd, (HMENU)(INT_PTR)IDC_SW_PROXY_USER, g_inst,
+                                          nullptr);
+        state->labelPass = CreateWindowExW(0, L"STATIC", L"代理密码（可选）：",
+                                           WS_CHILD | WS_VISIBLE | SS_LEFT, 28, 170, 120, 20, hwnd,
+                                           nullptr, g_inst, nullptr);
+        state->editPass = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
+                                              ES_PASSWORD,
+                                          150, 167, 220, 24, hwnd,
+                                          (HMENU)(INT_PTR)IDC_SW_PROXY_PASS, g_inst, nullptr);
+        HWND hint = CreateWindowExW(
+            0, L"STATIC",
+            L"示例：地址 127.0.0.1 / 端口 7890；IPv6 请直接填写地址（如 ::1）。\r\n"
+            L"用户名和密码可留空；填写后使用 HTTP Basic / SOCKS5 用户名密码认证。",
+            WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 196, 496, 36, hwnd,
+            (HMENU)(INT_PTR)IDC_SW_PROXY_SOCKS + 100, g_inst, nullptr);
+        HWND ok = CreateWindowExW(0, L"BUTTON", L"确定",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON | WS_GROUP,
+                                  350, 238, 74, 26, hwnd, (HMENU)(INT_PTR)IDOK, g_inst, nullptr);
+        HWND cancel = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                      430, 238, 74, 26, hwnd, (HMENU)(INT_PTR)IDCANCEL, g_inst,
+                                      nullptr);
+        if (g_font) {
+            SendMessageW(state->radioSystem, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(state->radioHttp, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(state->radioSocks, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(state->labelHost, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(state->editHost, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(state->labelPort, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(state->editPort, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(state->labelUser, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(state->editUser, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(state->labelPass, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(state->editPass, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(hint, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(ok, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(cancel, WM_SETFONT, (WPARAM)g_font, TRUE);
+        }
+        HWND checked = state->radioSystem;
+        if (state->initial.mode == HttpProxyMode::Http) checked = state->radioHttp;
+        if (state->initial.mode == HttpProxyMode::Socks5) checked = state->radioSocks;
+        if (checked) SendMessageW(checked, BM_SETCHECK, BST_CHECKED, 0);
+        if (state->initial.mode != HttpProxyMode::System) {
+            if (state->editHost) SetWindowTextW(state->editHost, state->initial.host.c_str());
+            if (state->editPort && state->initial.port != 0)
+                SetWindowTextW(state->editPort, std::to_wstring(state->initial.port).c_str());
+            if (state->editUser && !state->initial.username.empty())
+                SetWindowTextW(state->editUser, state->initial.username.c_str());
+            if (state->editPass && !state->initial.password.empty())
+                SetWindowTextW(state->editPass, state->initial.password.c_str());
+        }
+        UpdateProxyDialogInputs(state);
+        return 0;
+    }
+    default:
+        break;
+    }
+    if (!state) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        int notify = HIWORD(wp);
+        if (id == IDC_SW_PROXY_SYSTEM || id == IDC_SW_PROXY_HTTP || id == IDC_SW_PROXY_SOCKS) {
+            if (notify == BN_CLICKED) UpdateProxyDialogInputs(state);
+            return 0;
+        }
+        if (id == IDOK) {
+            HttpProxyConfig chosen;
+            if (SendMessageW(state->radioSystem, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                chosen = HttpProxyConfig();
+            } else {
+                bool socks = SendMessageW(state->radioSocks, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                std::wstring host = TrimUiText(GetTextOf(state->editHost));
+                std::wstring port = TrimUiText(GetTextOf(state->editPort));
+                if (host.empty()) {
+                    MessageBoxW(hwnd, L"请输入代理服务器地址。", L"代理设置", MB_ICONWARNING);
+                    return 0;
+                }
+                std::wstring endpoint = host;
+                if (!(host.size() >= 2 && host.front() == L'[' && host.back() == L']') &&
+                    host.find(L':') != std::wstring::npos) {
+                    endpoint = L"[" + host + L"]";
+                }
+                std::wstring spec = std::wstring(socks ? L"socks5://" : L"http://") + endpoint;
+                if (!port.empty()) spec += L":" + port;
+                std::wstring err;
+                if (!HttpParseProxySpec(spec, chosen, err)) {
+                    MessageBoxW(hwnd, err.c_str(), L"代理设置", MB_ICONWARNING);
+                    return 0;
+                }
+                chosen.username = TrimUiText(GetTextOf(state->editUser));
+                chosen.password = GetTextOf(state->editPass);
+                if (!HttpValidateProxyConfig(chosen, err)) {
+                    MessageBoxW(hwnd, err.c_str(), L"代理设置", MB_ICONWARNING);
+                    return 0;
+                }
+            }
+            state->result = chosen;
+            state->accepted = true;
+            state->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == IDCANCEL) {
+            state->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        state->done = true;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        state->win = nullptr;
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+void EditProxySettings() {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ProxyDialogProc;
+        wc.hInstance = g_inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hIcon = LoadIconW(g_inst, MAKEINTRESOURCEW(IDI_APP));
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"EbcProxyDialog";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    ProxyDialogState state;
+    state.initial = EffectiveProxyConfig();
+    RECT rc = { 0, 0, 520, 278 };
+    AdjustWindowRect(&rc, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE);
+    int dlgW = rc.right - rc.left;
+    int dlgH = rc.bottom - rc.top;
+    HWND root = GetAncestor(g_win, GA_ROOT);
+    if (!root) root = g_win;
+    RECT anchor{};
+    GetWindowRect(root, &anchor);
+    int x = anchor.left + ((anchor.right - anchor.left) - dlgW) / 2;
+    int y = anchor.top + ((anchor.bottom - anchor.top) - dlgH) / 2;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST), &mi)) {
+        if (x + dlgW > mi.rcWork.right) x = mi.rcWork.right - dlgW;
+        if (y + dlgH > mi.rcWork.bottom) y = mi.rcWork.bottom - dlgH;
+        if (x < mi.rcWork.left) x = mi.rcWork.left;
+        if (y < mi.rcWork.top) y = mi.rcWork.top;
+    }
+    HWND win = CreateWindowExW(WS_EX_DLGMODALFRAME, L"EbcProxyDialog", L"代理设置",
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, x, y, dlgW, dlgH,
+                               root, nullptr, g_inst, &state);
+    if (!win) return;
+    state.win = win;
+    EnableWindow(g_win, FALSE);
+    ShowWindow(win, SW_SHOW);
+    UpdateWindow(win);
+    if (state.editHost) SetFocus(SendMessageW(state.radioSystem, BM_GETCHECK, 0, 0) == BST_CHECKED
+                                     ? state.radioSystem
+                                     : state.editHost);
+    MSG msg;
+    while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(win, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (g_win) EnableWindow(g_win, TRUE);
+    if (g_win) SetActiveWindow(g_win);
+    if (!state.accepted) return;
+    g_proxyOverrideActive = true;
+    g_proxyOverrideConfig = state.result;
+    HttpSetProxyConfig(state.result);
+    AppendLog(L"已更新本次运行的代理设置：" + HttpProxyDescribe(state.result) +
+              L"（界面设置优先于配置文件与系统代理，不写入文件），重新检测...");
+    StartDetection();
+}
+
+// ===========================================================================
 // list view drawing / interaction
 // ===========================================================================
 LRESULT OnListCustomDraw(LPNMLVCUSTOMDRAW cd) {
@@ -1001,6 +1299,7 @@ void LayoutPanel(int width, int height) {
     if (inner < 200) inner = 200;
     if (g_btnRefresh) MoveWindow(g_btnRefresh, 12, kToolbarY, 104, 28, TRUE);
     if (g_btnPaths) MoveWindow(g_btnPaths, 124, kToolbarY, 150, 28, TRUE);
+    if (g_btnProxy) MoveWindow(g_btnProxy, 596, kToolbarY, 140, 28, TRUE);
     if (g_chkShowIgnored) MoveWindow(g_chkShowIgnored, 282, kToolbarY + 4, 130, 24, TRUE);
     if (g_chkAutoBackup) MoveWindow(g_chkAutoBackup, 424, kToolbarY + 4, 160, 24, TRUE);
     if (g_progress) MoveWindow(g_progress, 12, kProgressY, inner, 10, TRUE);
@@ -1059,6 +1358,7 @@ void OnCreate(HWND hwnd) {
                                       kToolbarY + 4, 160, 24, hwnd,
                                       (HMENU)(INT_PTR)IDC_SW_AUTOBACKUP, g_inst, nullptr);
     if (g_font) SendMessageW(g_chkAutoBackup, WM_SETFONT, (WPARAM)g_font, TRUE);
+    g_btnProxy = CreateButton(hwnd, L"代理设置...", 596, kToolbarY, 140, 28, IDC_SW_PROXY);
 
     g_progress = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE,
                                  12, kProgressY, 600, 10, hwnd, (HMENU)(INT_PTR)IDC_SW_PROGRESS, g_inst,
@@ -1143,6 +1443,9 @@ LRESULT CALLBACK SoftwareWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDC_SW_PATHS_BTN:
             EditCustomPaths();
+            return 0;
+        case IDC_SW_PROXY:
+            EditProxySettings();
             return 0;
         case IDC_SW_SHOWIGNORED:
             if (HIWORD(wp) == BN_CLICKED) StartDetection();
@@ -1346,6 +1649,7 @@ LRESULT CALLBACK SoftwareWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_hint = nullptr;
         g_btnRefresh = nullptr;
         g_btnPaths = nullptr;
+        g_btnProxy = nullptr;
         g_chkShowIgnored = nullptr;
         g_chkAutoBackup = nullptr;
         g_panelStarted = false;
@@ -1384,6 +1688,9 @@ HWND CreateSoftwarePanel(HINSTANCE inst, HWND parent, int x, int y, int width, i
     g_ignored.clear();
     g_sessionRoots.clear();
     g_sessionRecursive = -1;
+    g_proxyOverrideActive = false;
+    g_proxyOverrideConfig = HttpProxyConfig();
+    HttpSetProxyConfig(HttpProxyConfig());
     g_detectStatus = DetectionStatus::Loading;
 
     HWND panel = CreateWindowExW(0, kSoftwarePanelClass, L"",

@@ -49,6 +49,14 @@
 #define IDC_SW_PANEL         2014
 #define IDC_SW_AUTOBACKUP    2015  // software toolbar: auto-backup the old version before overwriting
 #define IDC_SW_PATHS_RECURSE 2016  // custom detection paths dialog: walk sub-directories
+#define IDC_SW_PROXY         2017  // software toolbar: proxy settings dialog
+#define IDC_SW_PROXY_SYSTEM  2018  // proxy dialog: use Windows system proxy (default)
+#define IDC_SW_PROXY_HTTP    2019  // proxy dialog: explicit HTTP proxy
+#define IDC_SW_PROXY_SOCKS   2020  // proxy dialog: explicit SOCKS5 proxy
+#define IDC_SW_PROXY_HOST    2021  // proxy dialog: proxy host
+#define IDC_SW_PROXY_PORT    2022  // proxy dialog: proxy port
+#define IDC_SW_PROXY_USER    2023  // proxy dialog: optional proxy username
+#define IDC_SW_PROXY_PASS    2024  // proxy dialog: optional proxy password
 
 #define WM_APP_LOG       (WM_APP + 1)
 #define WM_APP_PROGRESS  (WM_APP + 2)

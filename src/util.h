@@ -4,6 +4,7 @@
 #include <vector>
 #include <functional>
 #include <cstdint>
+#include <utility>
 
 using LogFn = std::function<void(const std::wstring&)>;
 using ProgressFn = std::function<void(int percent)>;
@@ -50,19 +51,30 @@ struct CapturedProcess {
     bool timedOut = false;
     bool cancelled = false;
     DWORD exitCode = 1;
+    DWORD win32Error = 0;    // GetLastError() from CreateProcessW when start failed
     std::wstring error;      // start failure detail
     std::wstring output;     // combined output, capped at 256 KB
 };
 
+// Formats a Win32 error code as "拒绝访问。" (system message, trailing punctuation
+// trimmed).  Returns "未知错误" when the code has no message.
+std::wstring DescribeWin32Error(DWORD code);
+
+// True when the current user can open the file for reading (and therefore can
+// normally execute it).  `error` receives the Win32 error code on failure.
+bool CanReadFile(const std::wstring& path, DWORD& error);
+
 // Runs `exePath args` in `workingDir` and captures its output.  When `envName` is
 // non-empty it is set to `envValue` for the child only (the parent environment is
-// restored), which is how the official updater is pinned to the existing install
-// directory.  `timeoutSeconds` <= 0 means 1800; `cancelled` is polled every 200 ms
-// and terminates the child when it returns true.
+// never modified), which is how the official updater is pinned to the existing
+// install directory.  `extraEnv` adds/overrides further child-only variables
+// (proxy variables for official updaters).  `timeoutSeconds` <= 0 means 1800;
+// `cancelled` is polled every 200 ms and terminates the child when it returns true.
 CapturedProcess RunProcessCapture(const std::wstring& exePath, const std::wstring& args,
                                   const std::wstring& workingDir,
                                   const std::wstring& envName, const std::wstring& envValue,
-                                  int timeoutSeconds, const std::function<bool()>& cancelled);
+                                  int timeoutSeconds, const std::function<bool()>& cancelled,
+                                  const std::vector<std::pair<std::wstring, std::wstring>>& extraEnv = {});
 bool IsProcessRunningFromDirectory(const std::wstring& dir, std::vector<std::wstring>* names);
 
 // file copy merge with progress (bytes done / total)

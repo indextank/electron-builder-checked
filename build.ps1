@@ -94,7 +94,7 @@ $cmd = @(
      "src\http.cpp src\software.cpp src\detect.cpp src\upgrade.cpp src\softwarecli.cpp src\softwareui.cpp " +
      "build\app.res build\version.res " +
      "/Fe:bin\electron-builder-checked.exe /link /SUBSYSTEM:WINDOWS /MACHINE:X64 " +
-     "user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib crypt32.lib winhttp.lib version.lib")
+    "user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib crypt32.lib winhttp.lib ws2_32.lib version.lib uuid.lib")
 ) -join ' && '
 
 cmd /c $cmd

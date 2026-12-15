@@ -5,6 +5,7 @@
 #include <tlhelp32.h>
 #include <cstdio>
 #include <cstdarg>
+#include <cwchar>
 #include <algorithm>
 #include <mutex>
 #include <thread>
@@ -312,6 +313,36 @@ std::wstring EnsureEngineFile(int resourceId, const wchar_t* fileName, std::wstr
 // ---------------------------------------------------------------------------
 // process helpers
 // ---------------------------------------------------------------------------
+std::wstring DescribeWin32Error(DWORD code) {
+    if (code == 0) return L"未知错误";
+    wchar_t* buffer = nullptr;
+    const DWORD chars = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                           FORMAT_MESSAGE_IGNORE_INSERTS,
+                                       nullptr, code, 0, (LPWSTR)&buffer, 0, nullptr);
+    std::wstring text;
+    if (chars != 0 && buffer) text.assign(buffer, chars);
+    if (buffer) LocalFree(buffer);
+    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L' ' ||
+                             text.back() == L'\t' || text.back() == L'.' || text.back() == L'。')) {
+        text.pop_back();
+    }
+    if (text.empty()) text = L"未知错误";
+    return text;
+}
+
+bool CanReadFile(const std::wstring& path, DWORD& error) {
+    error = 0;
+    HANDLE h = CreateFileW(FixLongPath(path).c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        return false;
+    }
+    CloseHandle(h);
+    return true;
+}
+
 bool RunProcess(const std::wstring& exePath, const std::wstring& args, DWORD& exitCode,
                 std::wstring& error, bool hidden) {
     std::wstring cmd = L"\"" + exePath + L"\"";
@@ -323,7 +354,9 @@ bool RunProcess(const std::wstring& exePath, const std::wstring& args, DWORD& ex
     std::wstring cmdline = cmd;
     if (!CreateProcessW(exePath.c_str(), &cmdline[0], nullptr, nullptr, FALSE, flags,
                         nullptr, nullptr, &si, &pi)) {
-        error = L"启动进程失败（错误码 " + std::to_wstring(GetLastError()) + L"）";
+        const DWORD code = GetLastError();
+        error = L"启动进程失败（错误码 " + std::to_wstring(code) + L"：" +
+                DescribeWin32Error(code) + L"）: " + exePath;
         return false;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -336,7 +369,8 @@ bool RunProcess(const std::wstring& exePath, const std::wstring& args, DWORD& ex
 CapturedProcess RunProcessCapture(const std::wstring& exePath, const std::wstring& args,
                                   const std::wstring& workingDir,
                                   const std::wstring& envName, const std::wstring& envValue,
-                                  int timeoutSeconds, const std::function<bool()>& cancelled) {
+                                  int timeoutSeconds, const std::function<bool()>& cancelled,
+                                  const std::vector<std::pair<std::wstring, std::wstring>>& extraEnv) {
     CapturedProcess out;
     std::wstring cmd = L"\"" + exePath + L"\"";
     if (!args.empty()) cmd += L" " + args;
@@ -365,35 +399,65 @@ CapturedProcess RunProcessCapture(const std::wstring& exePath, const std::wstrin
     si.hStdInput = (nul != INVALID_HANDLE_VALUE) ? nul : GetStdHandle(STD_INPUT_HANDLE);
     if (!si.hStdInput) si.hStdInput = pipeWrite;  // never hand CreateProcess a NULL handle
 
-    // Pin the application's home/install environment variable to the existing
-    // directory, so the official updater works in place and never falls back to a
-    // per-user directory on the system drive.
-    std::wstring oldEnv;
-    bool envSaved = false;
-    if (!envName.empty()) {
-        DWORD need = GetEnvironmentVariableW(envName.c_str(), nullptr, 0);
-        if (need > 0) {
-            oldEnv.resize((size_t)need);
-            DWORD got = GetEnvironmentVariableW(envName.c_str(), &oldEnv[0], (DWORD)oldEnv.size());
-            oldEnv.resize((size_t)got);
-            envSaved = true;
+    // Build an explicit child environment block instead of mutating the parent
+    // process environment: concurrent upgrades (or other threads reading the
+    // environment) never observe the temporary override.  The block starts as a
+    // copy of the current environment, drops the names we override, appends the
+    // overrides and is sorted case-insensitively as Windows requires.  Hidden
+    // "=C:" drive entries are preserved untouched.
+    const bool overrideEnv = !envName.empty() || !extraEnv.empty();
+    std::vector<wchar_t> envBlock;
+    const wchar_t* envBlockPtr = nullptr;
+    DWORD flags = CREATE_NO_WINDOW;
+    if (overrideEnv) {
+        auto isOverridden = [&](const std::wstring& name) {
+            if (!envName.empty() && _wcsicmp(name.c_str(), envName.c_str()) == 0) return true;
+            for (const auto& item : extraEnv) {
+                if (_wcsicmp(name.c_str(), item.first.c_str()) == 0) return true;
+            }
+            return false;
+        };
+        std::vector<std::wstring> entries;
+        LPWCH current = GetEnvironmentStringsW();
+        if (current) {
+            for (const wchar_t* p = current; *p != L'\0'; p += wcslen(p) + 1) {
+                const std::wstring entry(p);
+                const size_t eq = entry[0] == L'=' ? entry.find(L'=', 1) : entry.find(L'=');
+                const std::wstring name = eq == std::wstring::npos ? entry : entry.substr(0, eq);
+                if (!isOverridden(name)) entries.push_back(entry);
+            }
+            FreeEnvironmentStringsW(current);
         }
-        SetEnvironmentVariableW(envName.c_str(), envValue.c_str());
+        if (!envName.empty()) entries.push_back(envName + L"=" + envValue);
+        for (const auto& item : extraEnv) entries.push_back(item.first + L"=" + item.second);
+        std::sort(entries.begin(), entries.end(), [](const std::wstring& a, const std::wstring& b) {
+            return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(),
+                                        static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
+        });
+        for (const auto& entry : entries) {
+            envBlock.insert(envBlock.end(), entry.begin(), entry.end());
+            envBlock.push_back(L'\0');
+        }
+        if (envBlock.empty()) envBlock.push_back(L'\0');
+        envBlock.push_back(L'\0');
+        envBlockPtr = envBlock.data();
+        flags |= CREATE_UNICODE_ENVIRONMENT;
     }
 
     std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
     cmdline.push_back(L'\0');
     PROCESS_INFORMATION pi{};
-    DWORD flags = CREATE_NO_WINDOW;
+    LPVOID childEnv = envBlockPtr ? static_cast<LPVOID>(envBlock.data()) : nullptr;
     BOOL started = CreateProcessW(exePath.c_str(), cmdline.data(), nullptr, nullptr, TRUE, flags,
-                                  nullptr, workingDir.empty() ? nullptr : workingDir.c_str(), &si, &pi);
+                                  childEnv,
+                                  workingDir.empty() ? nullptr : workingDir.c_str(), &si, &pi);
     if (!started) {
-        out.error = L"启动进程失败（错误码 " + std::to_wstring(GetLastError()) + L"）";
+        out.win32Error = GetLastError();
+        out.error = L"启动进程失败（错误码 " + std::to_wstring(out.win32Error) + L"：" +
+                    DescribeWin32Error(out.win32Error) + L"）: " + exePath;
         CloseHandle(pipeRead);
         CloseHandle(pipeWrite);
         if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-        if (envSaved) SetEnvironmentVariableW(envName.c_str(), oldEnv.c_str());
-        else if (!envName.empty()) SetEnvironmentVariableW(envName.c_str(), nullptr);
         return out;
     }
     out.started = true;
@@ -450,8 +514,6 @@ CapturedProcess RunProcessCapture(const std::wstring& exePath, const std::wstrin
         out.output = U82W(collected);
     }
 
-    if (envSaved) SetEnvironmentVariableW(envName.c_str(), oldEnv.c_str());
-    else if (!envName.empty()) SetEnvironmentVariableW(envName.c_str(), nullptr);
     return out;
 }
 

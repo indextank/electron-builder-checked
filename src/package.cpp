@@ -285,31 +285,37 @@ static const size_t kPortableBackupKeep = 3;
 //     WB-ACTIVATION-1
 //     <revision>
 //     healthy
-//     <version>
-//     <previous version, "-" when none>
-//     <failed attempt count>
+//     <active version>
+//     -
+//     0
 //
-// A plain file copy never creates that record, so after an upgrade the launcher
-// refuses to start with
-// "The application cannot start safely. Please repair or reinstall it."
-// Writing the same record (healthy, pointing at the new version) is what the
-// official installer does, and it is the only step a file-copy upgrade misses.
+// The launcher validates the record strictly (verified against WorkBuddy 5.13.1):
+// six newline-terminated lines (LF only), line index 3 is the active version,
+// line index 4 must be exactly "-" (the pending candidate version; there is none
+// while healthy) and line index 5 must be "0" (failed start attempts).  Writing
+// the previous version into index 4 makes the launcher refuse to start with "The
+// application cannot start safely. Please repair or reinstall it."  A plain file
+// copy never creates that record at all, so that is the only step a file-copy
+// upgrade misses.
 
-static std::wstring ReadTextFileLimited(const std::wstring& path, size_t limit) {
+static std::string ReadFileBytesLimited(const std::wstring& path, size_t limit) {
+    std::string bytes;
     HANDLE h = CreateFileW(FixLongPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return std::wstring();
+    if (h == INVALID_HANDLE_VALUE) return bytes;
     LARGE_INTEGER size{};
-    GetFileSizeEx(h, &size);
-    std::string bytes;
-    if (size.QuadPart > 0 && (uint64_t)size.QuadPart <= limit) {
+    if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && (uint64_t)size.QuadPart <= limit) {
         bytes.resize((size_t)size.QuadPart);
         DWORD read = 0;
         if (!ReadFile(h, &bytes[0], (DWORD)bytes.size(), &read, nullptr)) bytes.clear();
         else bytes.resize(read);
     }
     CloseHandle(h);
-    return U82W(bytes);
+    return bytes;
+}
+
+static std::wstring ReadTextFileLimited(const std::wstring& path, size_t limit) {
+    return U82W(ReadFileBytesLimited(path, limit));
 }
 
 // Reads the "version" string of a JSON document (the only field needed here).
@@ -327,30 +333,68 @@ static std::wstring JsonVersionValue(const std::wstring& json) {
 }
 
 struct ActivationRecord {
-    bool present = false;
-    uint32_t revision = 0;
-    std::wstring state;
-    std::wstring version;
-    std::wstring previous;
+    bool valid = false;       // canonical healthy record (exact 6 LF-terminated lines)
+    uint32_t revision = 0;    // parsed revision; 0 when missing or malformed
+    std::wstring version;     // active version (line index 3), only when valid
 };
+
+// Revision is a decimal positive integer; reject signs, leading zeros, overflow.
+static bool ParseActivationRevision(const std::string& text, uint32_t& value) {
+    if (text.empty() || text.size() > 10) return false;
+    if (text.size() > 1 && text[0] == '0') return false;
+    uint64_t parsed = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        parsed = parsed * 10 + (uint64_t)(c - '0');
+    }
+    if (parsed < 1 || parsed > 0xFFFFFFFEull) return false;
+    value = (uint32_t)parsed;
+    return true;
+}
+
+// Version text accepted by the launcher's validator (3 or 4 numeric components).
+static bool IsActivationVersionText(const std::string& text) {
+    if (text.empty() || text.size() > 64) return false;
+    int parts = 0;
+    size_t pos = 0;
+    while (true) {
+        size_t dot = text.find('.', pos);
+        size_t end = dot == std::string::npos ? text.size() : dot;
+        if (end == pos || end - pos > 10) return false;
+        for (size_t i = pos; i < end; ++i)
+            if (text[i] < '0' || text[i] > '9') return false;
+        ++parts;
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    return parts == 3 || parts == 4;
+}
 
 static ActivationRecord ReadActivationRecord(const std::wstring& path) {
     ActivationRecord record;
-    std::wstring text = ReadTextFileLimited(path, 4096);
-    if (text.empty()) return record;
-    std::vector<std::wstring> lines;
-    std::wstring current;
-    for (wchar_t c : text) {
-        if (c == L'\n') { lines.push_back(current); current.clear(); }
-        else if (c != L'\r') current.push_back(c);
+    const std::string raw = ReadFileBytesLimited(path, 4096);
+    if (raw.empty()) return record;
+    std::vector<std::string> lines;
+    size_t start = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        if (c == '\0' || c == '\r') return record;
+        if (c == '\n') {
+            lines.push_back(raw.substr(start, i - start));
+            start = i + 1;
+        }
     }
-    if (!current.empty()) lines.push_back(current);
-    if (lines.size() < 4 || lines[0] != L"WB-ACTIVATION-1") return record;
-    record.present = true;
-    record.revision = (uint32_t)_wtoi(lines[1].c_str());
-    record.state = lines[2];
-    record.version = lines[3];
-    if (lines.size() > 4) record.previous = lines[4];
+    // Anything but exactly six LF-terminated lines is not canonical.
+    if (start != raw.size() || lines.size() != 6) return record;
+    // Parse the revision independently so a record damaged in another field but
+    // still carrying a valid counter keeps moving instead of restarting at 1.
+    ParseActivationRevision(lines[1], record.revision);
+    if (lines[0] != "WB-ACTIVATION-1" || record.revision == 0) return record;
+    if (lines[2] != "healthy") return record;
+    if (!IsActivationVersionText(lines[3])) return record;
+    if (lines[4] != "-" || lines[5] != "0") return record;
+    record.valid = true;
+    record.version = U82W(lines[3]);
     return record;
 }
 
@@ -381,42 +425,74 @@ static std::wstring FindVersionedLayoutVersion(const std::wstring& dir) {
     return best;
 }
 
-// Records the versioned layout as activated after the files were copied.  This is
-// a no-op for the ordinary (flat, electron-builder) application layout.
-static void ActivateVersionedLayout(const std::wstring& targetDir, const LogFn& log) {
-    const std::wstring version = FindVersionedLayoutVersion(targetDir);
-    if (version.empty()) return;
+// Rewrites activation.record atomically (temp file + MoveFileEx replace).  Returns
+// false and fills `error` when the record cannot be written, so a non-startable
+// install is reported as a failed upgrade instead of a false success.
+static bool WriteActivationRecord(const std::wstring& targetDir, const std::wstring& version,
+                                  const LogFn& log, std::wstring& error) {
     const std::wstring recordPath = JoinPath(targetDir, L"activation.record");
-    ActivationRecord previous = ReadActivationRecord(recordPath);
-    if (previous.present && previous.version == version && previous.state == L"healthy") {
+    const ActivationRecord previous = ReadActivationRecord(recordPath);
+    if (previous.valid && previous.version == version) {
         if (log) log(L"版本激活记录已指向当前版本: " + version);
-        return;
+        return true;
     }
-    // The revision is a monotonically increasing counter; keep it moving when an
-    // earlier activation exists, otherwise start at 1 like a fresh install.
-    const uint32_t revision = previous.present ? previous.revision + 1 : 1;
-    std::wstring previousVersion = previous.present ? previous.version : L"-";
-    if (previousVersion.empty()) previousVersion = L"-";
+    // Keep the counter moving when a previous revision can be parsed; stop before
+    // overflow and restart at 1 instead of wrapping around to 0.
+    uint32_t revision = 1;
+    if (previous.revision > 0 && previous.revision < 0xFFFFFFFEu) revision = previous.revision + 1;
     std::wstring text = L"WB-ACTIVATION-1\n";
     text += std::to_wstring(revision) + L"\n";
     text += L"healthy\n";
     text += version + L"\n";
-    text += previousVersion + L"\n";
+    // Fifth line (index 4) is the pending candidate version: always "-" for a
+    // healthy record.  The previous version is NOT recorded here (a second upgrade
+    // writing the old version here made WorkBuddy's launcher reject the record and
+    // refuse to start).
+    text += L"-\n";
     text += L"0\n";
-    HANDLE h = CreateFileW(FixLongPath(recordPath).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+    const std::string utf8 = W2U8(text);
+    const std::wstring tempPath = JoinPath(targetDir, L"activation.record.ebc-tmp");
+    HANDLE h = CreateFileW(FixLongPath(tempPath).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        if (log) log(L"警告：无法写入版本激活记录 activation.record（应用可能拒绝启动）");
-        return;
+        const DWORD err = GetLastError();
+        error = L"无法写入版本激活记录 activation.record（" + recordPath + L"）：" + DescribeWin32Error(err);
+        return false;
     }
-    const std::string utf8 = W2U8(text);
     DWORD written = 0;
-    WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
+    const BOOL wrote = WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
+    const DWORD writeErr = wrote ? ERROR_SUCCESS : GetLastError();
     CloseHandle(h);
+    if (!wrote || written != (DWORD)utf8.size()) {
+        DeleteFileW(FixLongPath(tempPath).c_str());
+        error = L"无法写入版本激活记录 activation.record（" + recordPath + L"）：" +
+                (writeErr ? DescribeWin32Error(writeErr) : L"写入字节数不完整");
+        return false;
+    }
+    if (!MoveFileExW(FixLongPath(tempPath).c_str(), FixLongPath(recordPath).c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD err = GetLastError();
+        DeleteFileW(FixLongPath(tempPath).c_str());
+        error = L"无法替换版本激活记录 activation.record（" + recordPath + L"）：" + DescribeWin32Error(err);
+        return false;
+    }
     if (log) {
         log(std::wstring(L"已写入版本激活记录 activation.record（版本 ") + version +
             L"，revision " + std::to_wstring(revision) + L"）");
     }
+    return true;
+}
+
+// Records the versioned layout as activated after the files were copied.  This is
+// a no-op for the ordinary (flat, electron-builder) application layout.  The
+// version comes from the payload just extracted first (authoritative for this
+// upgrade) and falls back to the target directory's newest candidate.
+static bool ActivateVersionedLayout(const std::wstring& extractedDir, const std::wstring& targetDir,
+                                    const LogFn& log, std::wstring& error) {
+    std::wstring version = FindVersionedLayoutVersion(extractedDir);
+    if (version.empty()) version = FindVersionedLayoutVersion(targetDir);
+    if (version.empty()) return true;
+    return WriteActivationRecord(targetDir, version, log, error);
 }
 
 bool ApplyExtracted(const std::wstring& extractedDir, const std::wstring& targetDir,
@@ -440,7 +516,8 @@ bool ApplyExtracted(const std::wstring& extractedDir, const std::wstring& target
         return false;
     }
 
-    const std::vector<std::wstring> preserve = { L"data", L"version.dll", L"portable.ini", L"portable-shim-backup" };
+    const std::vector<std::wstring> preserve = { L"data", L"version.dll", L"portable.ini",
+                                                 L"portable-shim-backup", L"portable-launch.exe" };
 
     if (backup) {
         if (phase) phase(true);
@@ -505,8 +582,9 @@ bool ApplyExtracted(const std::wstring& extractedDir, const std::wstring& target
         return false;
 
     // A versioned layout (WorkBuddy 5.12.3+) needs its activation record; without
-    // it the launcher reports "cannot start safely" after a file-copy upgrade.
-    ActivateVersionedLayout(targetDir, log);
+    // it the launcher reports "cannot start safely" after a file-copy upgrade.  A
+    // record that cannot be written fails the apply instead of reporting success.
+    if (!ActivateVersionedLayout(extractedDir, targetDir, log, error)) return false;
 
     if (log) {
         log(L"Applied, copied " + FormatSize(copied) + L".");

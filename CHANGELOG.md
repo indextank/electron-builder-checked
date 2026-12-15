@@ -2,6 +2,87 @@
 
 本项目遵循语义化版本；版本号以 package.json 的 version 为唯一来源。
 
+## [1.8.0] - 2026-12-15
+
+### Added
+
+- feat: 升级成功后，如果便携目录中存在 `portable-launch.exe`，且桌面（当前用户桌面与公共桌面）没有该软件的快捷方式（按快捷方式名称或快捷方式目标位于安装目录内判断），自动创建指向 `portable-launch.exe` 的桌面快捷方式（工作目录为便携目录、图标取自启动器）；已有快捷方式时不重复创建，创建失败只记录警告、不影响升级成功。适用于 WorkBuddy 这类不能加载 `version.dll`、只能经启动器重定向数据目录的应用，避免升级后仍从旧快捷方式直接启动主程序导致数据写回系统盘或绕过便携配置。桌面目录可用 `ELECTRON_BUILDER_CHECKED_DESKTOP_DIR` 环境变量覆盖（测试用）。
+
+### Fixed
+
+- fix: 文件级复制升级的保留列表新增 `portable-launch.exe`，避免安装包载荷中的同名文件覆盖便携启动器；该文件与 `version.dll`、`portable.ini`、`data\`、`portable-shim-backup\` 一样始终保留。
+
+### Other
+
+- tests: 新增 `portable-launch.exe` 保留与桌面快捷方式断言：无启动器的应用不创建快捷方式且载荷中的 `portable-launch.exe` 不会被复制、有启动器时创建指向 `portable-launch.exe` 的快捷方式（目标/工作目录/图标）并记录日志、同名已有快捷方式不覆盖、目标位于安装目录内的已有快捷方式抑制创建、桌面目录不可用时升级仍成功、自带更新器路径同样创建快捷方式；软件测试 358 → 374 项（离线）/ 404 → 420 项（`-Online`）。
+- docs: README 补充保留列表中的 `portable-launch.exe` 与桌面快捷方式行为说明；AGENTS.md 同步软件测试离线计数。
+## [1.7.0] - 2026-12-15
+
+### Added
+
+- feat: 代理设置新增可选用户名/密码认证：HTTP 代理使用 Basic 认证（预置 `Proxy-Authorization` 并对 CONNECT 挑战通过 `WinHttpSetCredentials` 重试一次），SOCKS5 桥接支持 RFC 1929 用户名/密码子协商；用户名与密码须同时填写或同时留空，日志与 `PROXY_SERVER` 不输出凭据。
+- feat: “代理设置...”对话框新增用户名/密码输入框（密码掩码显示，仅在手动代理时启用），并把认证菜单文案与提示改为支持用户名/密码；移除对话框顶部的代理优先级说明文字。
+- feat: `--config` 的 `[proxy]` 段新增可选 `username` / `password` 键（支持 `%VAR%` 环境变量展开）；CLI `--proxy` 支持 `http://user:pass@host:port` 与 `socks5://user:pass@host:port`（凭据支持百分号编码）。
+
+### Other
+
+- tests: 扩展本地 HTTP/SOCKS5 模拟代理支持认证校验（HTTP Basic 407 挑战与 SOCKS5 RFC 1929），补充凭据解析、成对校验、配置与 CLI 凭据生效、错误密码拒绝及输出不泄露凭据断言；离线软件测试 337 → 358 项（`-Online` 383 → 404 项）。
+- docs: README 补充代理认证（HTTP Basic / SOCKS5 RFC 1929）、界面用户名/密码、`[proxy]` 的 `username`/`password` 与 `--proxy` 凭据 URL 说明。
+
+## [1.6.2] - 2026-12-14
+
+### Fixed
+
+- fix: `activation.record` 的读取与校验改为与 WorkBuddy 启动器同等严格：仅精确 6 行、全部以 LF 结尾、无 CR/无 BOM/NUL、`WB-ACTIVATION-1`、合法正整数 revision（拒绝符号、前导零、溢出，范围 1..4294967294）、`healthy`、3~4 段数字版本号、第 5 行 `-`、第 6 行 `0` 才视为有效并允许跳过重写；此前宽容解析会把无尾换行、CRLF、多余空行或损坏字段误判为 healthy 而跳过修复。不合规记录一律重写为规范格式，结构合法但其它字段损坏的记录保留并递增原 revision，结构或 revision 无法解析时从 1 开始。
+- fix: `activation.record` 写入改为原子替换（同目录临时文件 `activation.record.ebc-tmp` + `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`），并检查 `WriteFile` 实际写入字节数与每一步 `GetLastError`；`ActivateVersionedLayout` 返回失败原因，写入/替换失败时 `ApplyExtracted` 返回错误、升级以 `ERROR_CODE=apply-failed` 失败并点名 `activation.record`，不再截断旧记录或误报升级成功。
+- fix: 版本化布局的激活版本号优先从本次解包目录的 `versions\<版本>\.versioned-layout-complete.json` 读取，读不到才回退扫描目标目录，避免目标目录中旧版本 marker 的修改时间更新时把记录写成旧版本。
+
+### Other
+
+- docs: README 补充 `activation.record` 严格校验/原子写入说明，以及已损坏且显示“已是最新”的安装如何用命令行同版本重装（`--cli software upgrade <id> --config <ini> --no-backup`）或手工 6 行格式恢复。
+- tests: 新增版本化布局 `activation.record` 字节级与修复路径断言：精确 6 行 LF、无 BOM、有效记录原样保留且不递增 revision、旧工具坏记录（第 5 行旧版本）保留并递增 revision、9 种非规范边界（缺尾换行 / CRLF / 多余空行 / 非数字 / 超长溢出 / 负数 / 超上限 / pending 状态 / 非零失败计数）、优先使用解包载荷版本、`activation.record` 不可替换时升级失败且无临时文件残留、修复路径后复用保留安装包重试成功；软件测试 299 → 337 项（离线）/ 383 项（`-Online`）。
+
+## [1.6.1] - 2026-12-14
+
+### Fixed
+
+- fix: 版本化布局（WorkBuddy 5.12.3+）的 `activation.record` 第 5 行恒写 `-`（healthy 状态没有待定候选版本）。此前把“上一版本号”写在第 5 行：首次激活（没有旧记录）碰巧写成 `-`，所以 5.12.3 能正常启动；第二次文件级升级到 5.13.1 时写成了 `5.12.3`，被 WorkBuddy 启动器严格校验（healthy 要求 6 行记录、第 5 行必须为 `-`、第 6 行必须为 `0`，经逆向 `WorkBuddy.exe` 验证）拒绝，弹出“应用无法安全启动，安装可能已损坏”。修复后第 5 行恒为 `-`，第 5 行不合法的旧记录在下次激活时会被重写；已对 5.13.1 安装补写合法记录并实测启动成功。
+
+### Other
+
+- tests: 版本化布局断言补全为 6 行，并断言第 5 行 `-`、第 6 行 `0`（第二次升级后第 5 行仍为 `-`，不再写入旧版本号）；软件测试 296 → 299 项（离线）/ 345 项（`-Online`）。
+- docs: README 修正 `activation.record` 字段说明与启动器校验规则。
+
+## [1.6.0] - 2026-12-14
+
+### Added
+
+- feat: “软件检测与升级”新增统一代理设置：默认使用 Windows 系统代理（`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`，自动支持静态代理 / PAC / WPAD），支持手动指定 HTTP 代理与 SOCKS5 代理，优先级为界面设置 / 命令行 `--proxy` > `--config` 的 `[proxy]` 段 > 系统代理；版本查询、重定向探测、下载以及官方更新器子进程共用同一份进程级配置，无需在各请求处零散实现。
+- feat: SOCKS5 支持通过内置 Winsock 回环桥接（无需新增第三方依赖）交给 WinHTTP，TLS 仍由 WinHTTP 完成；HTTP 代理使用 WinHTTP 命名代理；显式代理同时导出 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 给官方更新器子进程。
+- feat: 软件页工具栏新增“代理设置...”对话框（系统 / HTTP / SOCKS5，仅本次运行有效，保持零残留）；CLI 新增 `--proxy system|http://host:port|socks5://host:port` 及 `PROXY_MODE` / `PROXY_SERVER` / `PROXY_SOURCE` 输出；`--config` 支持只读 `[proxy]` 配置段（非法配置记录警告并回退系统代理）。
+
+### Other
+
+- tests: 新增代理配置解析、优先级（CLI 覆盖配置、配置覆盖系统）、非法配置回退与错误处理断言，并用本地 HTTP / SOCKS5 模拟代理验证真实版本请求走代理；离线软件测试 263 → 296 项。
+- docs: README 补充代理设置说明、`[proxy]` 配置段、CLI `--proxy` 与输出字段，以及 SOCKS5 桥接原理。
+
+## [1.5.1] - 2026-12-14
+
+### Fixed
+
+- fix: 补齐 1.5.0 新增的四个升级错误码的 CLI token（`updater-missing` / `updater-failed` / `updater-timeout` / `system-drive-refused`）：`UpgradeErrorCodeToken` 当时没有加分支，导致这几类失败在命令行里 `ERROR_CODE` 为空，只剩错误文案可读（首次构建后由测试发现）。
+- fix: 自带更新器在**当前账户无权读取**时给出可诊断的错误：升级前先用 `CreateFileW(GENERIC_READ)` 预检（不再等到 `CreateProcessW` 才报一个光秃秃的“错误码 5”），错误里写明更新器完整路径、`错误码 N：系统消息`，并在拒绝访问时附带修复提示（`takeown /f <安装目录> /r /d y` 与 `icacls <安装目录> /reset /t /c /q`，或以有权账户运行）。`RunProcess` / `RunProcessCapture` 的启动失败消息同样补上系统错误描述与可执行文件路径。
+- fix: `CapturedProcess` 新增 `win32Error`，升级结果据此区分“没启动起来”和“起来了但退出码非 0”。
+- fix: 官方更新器路径在报告前先解析为绝对路径（`FullPath`）：Hermes 的条目从 `apps\desktop\release\win-unpacked` 用 `..\..\..\..\..\bin\hermes.exe` 指回去，`UPDATER_EXE`、日志和“请手动运行该命令”的提示里不再出现相对段，可直接复制。
+- fix: Hermes 条目不再把 `HERMES_HOME` 固定到安装目录——`HERMES_HOME` 是该软件**按用户的数据根**（默认 `%LOCALAPPDATA%\hermes`，存放 pm 运行时、会话与缓存），之前固定到 `apps\desktop\release\win-unpacked` 会让启动器在应用目录里另建一套运行时（本机实测多出 718 MB 数据），并以“checkout 的更新属于 `<安装目录>`”为由不动真正的源码目录；现在交给 `bin\hermes.exe` 按自身路径定位 checkout。`updaterHomeEnv` 机制本身保留（仅当该变量确实代表安装目录时才用）。
+
+### Other
+
+- tests: 自带更新器新增“更新器文件不可读”断言（用 `icacls /deny` 造拒绝读权限的更新器，断言 `updater-failed`、`UPDATER_EXIT=-1`、错误里点名更新器路径、含“拒绝访问”与修复提示，且安装目录未被改动），并保留原来的成功用例作为负控。
+- tests: 新增一条源码级守卫，断言内置 `hermes` 条目没有把 `updaterHomeEnv` 设成 `HERMES_HOME`（该变量是按用户的数据根，不是安装目录）。
+- docs: README 补充自带更新器遇到权限问题时的排查方式。
+- tests: `-Online` 里 WorkBuddy 的两条断言不再假设“本机装的正好是最新版”（官方源已升到 5.13.1，本机 5.12.3），改为按显示出来的当前/最新版本推导期望动作（新增 `Compare-DottedVersion` 辅助函数）；“同版本不提升级”的原意仍由离线夹具覆盖。软件测试 263 项（离线）/ 309 项（`-Online`）。
+
 ## [1.5.0] - 2026-12-14
 
 ### Added

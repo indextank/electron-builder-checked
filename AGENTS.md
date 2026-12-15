@@ -52,7 +52,7 @@
 npm run typecheck
 npm test
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-software-tests.ps1          # 离线，当前 188 项
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-software-tests.ps1          # 离线，当前 374 项
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-software-tests.ps1 -Online   # 改动涉及在线版本源时
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1                   # 改动涉及安装包解析时
 ```
