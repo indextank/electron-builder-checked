@@ -175,6 +175,32 @@ try {
         Check ($null -ne $row) 'default detection: Cursor row present'
         if ($row) { Check ($row['CURRENT'] -match '^\d+\.\d+') ('Cursor current version: ' + $row['CURRENT']) }
     }
+    $zedExe = 'D:\Common\CodeTools\Zed\Zed.exe'
+    if (Test-Path $zedExe) {
+        $row = Get-Row $r.map 'zed'
+        Check ($null -ne $row) 'default detection: Zed row present in the portable directory'
+        if ($row) {
+            $zedVersion = ((Get-Item -LiteralPath $zedExe).VersionInfo.ProductVersion -split '\+')[0]
+            Check ($row['CURRENT'] -eq $zedVersion) `
+                ('Zed current is the product version ' + $zedVersion + ' (got ' + $row['CURRENT'] + ')')
+            Check ($row['BUTTON'] -ne 'unavailable') 'Zed has a configured upgrade source'
+        }
+    }
+    $openbitfunExe = 'D:\Common\CodeTools\OpenBitFun\openbitfun-desktop.exe'
+    if (Test-Path $openbitfunExe) {
+        $row = Get-Row $r.map 'openbitfun'
+        $openbitfunMeta = Join-Path (Split-Path $openbitfunExe) 'openbitfun-package.json'
+        $openbitfunVersion = ''
+        if (Test-Path $openbitfunMeta) {
+            $openbitfunVersion = (Get-Content -LiteralPath $openbitfunMeta -Raw -Encoding UTF8 | ConvertFrom-Json).version
+        }
+        Check ($null -ne $row -and $openbitfunVersion -and $row['CURRENT'] -eq $openbitfunVersion) `
+            ('OpenBitFun current version comes from openbitfun-package.json: ' + $row['CURRENT'])
+        if ($row) {
+            Check ($row['BUTTON'] -ne 'unavailable') 'OpenBitFun has a configured upgrade source'
+            Check ($row['SOURCE'] -eq 'github-latest') 'OpenBitFun version source is github-latest'
+        }
+    }
 
     # Current version must be the product version (exe product metadata / product.json),
     # not the bundled VS Code base version stored in package.json.
@@ -347,6 +373,43 @@ try {
             Check ($row['DOWNLOAD_URL'] -match '^https://github\.com/qishibo/AnotherRedisDesktopManager/releases/download/v(\d+\.\d+\.\d+)/Another-Redis-Desktop-Manager-win-\1-x64\.exe$') `
                 ('Another Redis Desktop Manager download URL follows the GitHub asset template: ' + $row['DOWNLOAD_URL'])
             Check (Test-RemoteFile $row['DOWNLOAD_URL']) 'Another Redis Desktop Manager release asset is reachable'
+        }
+    }
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== catalogue: OpenBitFun (openbitfun-package.json + GitHub latest) =="
+    # ------------------------------------------------------------------
+    $openbitfunDir = Join-Path $work 'catalogue\OpenBitFun'
+    New-FixtureApp $openbitfunDir 'openbitfun-desktop.exe' '0.0.0' -NoElectronMarkers
+    Write-TextFile (Join-Path $openbitfunDir 'openbitfun-package.json') `
+        '{"schemaVersion":1,"version":"2.0.0-preview","displayName":"OpenBitFun","executable":"openbitfun-desktop.exe"}'
+    $openbitfunCfg = Join-Path $work 'openbitfun-catalogue.ini'
+    Write-TextFile $openbitfunCfg (@(
+        '[software.openbitfun]'
+        ('path1=' + (Join-Path $openbitfunDir 'openbitfun-desktop.exe'))
+    ) -join "`r`n")
+
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $openbitfunCfg, '--offline')
+    Check ($r.exit -eq 0) 'OpenBitFun catalogue override list: exit code 0'
+    $row = Get-Row $r.map 'openbitfun'
+    Check ($null -ne $row) 'OpenBitFun catalogue entry is detected without Electron markers'
+    if ($row) {
+        Check ($row['NAME'] -eq 'OpenBitFun') ('OpenBitFun display name: ' + $row['NAME'])
+        Check ($row['SOURCE'] -eq 'github-latest') ('OpenBitFun version source: ' + $row['SOURCE'])
+        Check ($row['CURRENT'] -eq '2.0.0-preview') ('OpenBitFun current version from openbitfun-package.json: ' + $row['CURRENT'])
+        Check ($row['BUTTON'] -ne 'unavailable') 'OpenBitFun has a configured upgrade source'
+    }
+
+    if ($Online) {
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $openbitfunCfg)
+        $row = Get-Row $r.map 'openbitfun'
+        if ($row) {
+            Check ($row['LATEST_STATE'] -eq 'known') ('OpenBitFun latest from GitHub: ' + $row['LATEST'])
+            Check ($row['LATEST'] -match '^\d+\.\d+\.\d+') 'OpenBitFun latest looks like a version'
+            Check ($row['DOWNLOAD_URL'] -match '^https://github\.com/openBitFun/OpenBitFun/releases/download/v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?)/OpenBitFun-Desktop-\1-windows-x64\.exe$') `
+                ('OpenBitFun download URL follows the GitHub asset template: ' + $row['DOWNLOAD_URL'])
+            Check (Test-RemoteFile $row['DOWNLOAD_URL']) 'OpenBitFun release asset is reachable'
+            Check ($row['BUTTON'] -ne 'unavailable') 'OpenBitFun latest can be compared with the product version'
         }
     }
 
@@ -973,6 +1036,180 @@ Set-Content -LiteralPath (Join-Path $stage 'portable-launch.exe') -Value 'PAYLOA
     Check ($null -ne $row -and $row['CURRENT'] -eq '2.0.0') 'list refreshes the current version after upgrade'
 
     # ------------------------------------------------------------------
+    Write-Host "`n== OpenCode Rune self-extracting installer (zstd/tar) =="
+    # ------------------------------------------------------------------
+    $runeOldDir = Join-Path $apps 'OpenCodeLegacy'
+    New-FixtureApp $runeOldDir 'OpenCode.exe' '2.5.1'
+    $runeStage = Join-Path $work 'rune-stage'
+    New-Item -ItemType Directory -Force -Path (Join-Path $runeStage 'i18n') | Out-Null
+    Set-Content -LiteralPath (Join-Path $runeStage 'opencode-desktop.exe') -Value 'NEW-OPENCODE-DESKTOP' -Encoding ASCII -NoNewline
+    Set-Content -LiteralPath (Join-Path $runeStage 'opencode-desktop.dll') -Value 'NEW-OPENCODE-DLL' -Encoding ASCII -NoNewline
+    Set-Content -LiteralPath (Join-Path $runeStage 'opencode-cli.version') -Value '2.6.3' -Encoding ASCII -NoNewline
+    Set-Content -LiteralPath (Join-Path $runeStage 'i18n\zh-CN.json') -Value '{"ok":true}' -Encoding ASCII -NoNewline
+    $rune7z = Join-Path $root 'res\7za.exe'
+    $runeTar = Join-Path $work 'opencode-rune-payload.tar'
+    Push-Location -LiteralPath $runeStage
+    try { & $rune7z a -ttar $runeTar * | Out-Null } finally { Pop-Location }
+    Check ((Test-Path -LiteralPath $runeTar) -and ((Get-Item -LiteralPath $runeTar).Length -ge 512)) 'synthetic Rune tar payload created'
+    $runeZst = Join-Path $work 'opencode-rune-payload.zst'
+    $zstdScript = Join-Path $work 'make-rune-zst.js'
+    Write-TextFile $zstdScript @'
+const fs = require('fs');
+const zlib = require('zlib');
+fs.writeFileSync(process.argv[3], zlib.zstdCompressSync(fs.readFileSync(process.argv[2])));
+'@
+    & node $zstdScript $runeTar $runeZst
+    Check ((Test-Path -LiteralPath $runeZst) -and ((Get-Item -LiteralPath $runeZst).Length -gt 0)) 'synthetic Rune zstd payload created'
+    $hostBytes = New-Object byte[] 256
+    $hostBytes[0] = 0x4D
+    $hostBytes[1] = 0x5A
+    $zBytes = [IO.File]::ReadAllBytes($runeZst)
+    $tailBytes = [Text.Encoding]::ASCII.GetBytes('RUNE-INSTALLER-TRAILER-METADATA')
+    $setupBytes = New-Object byte[] ($hostBytes.Length + $zBytes.Length + $tailBytes.Length)
+    [Array]::Copy($hostBytes, 0, $setupBytes, 0, $hostBytes.Length)
+    [Array]::Copy($zBytes, 0, $setupBytes, $hostBytes.Length, $zBytes.Length)
+    [Array]::Copy($tailBytes, 0, $setupBytes, $hostBytes.Length + $zBytes.Length, $tailBytes.Length)
+    $runeSetup = Join-Path $work 'opencode-desktop-win-x64.exe'
+    [IO.File]::WriteAllBytes($runeSetup, $setupBytes)
+    $runeSetupUrl = 'file:///' + ($runeSetup -replace '\\', '/')
+    $runeCfg = Join-Path $work 'rune.ini'
+    Write-TextFile $runeCfg ((@(
+        '[detect]'
+        'roots='
+        'discover=0'
+        'catalog=0'
+        ''
+        '[software.opencode]'
+        'name=OpenCode Desktop'
+        ('path1=' + (Join-Path $runeOldDir 'OpenCode.exe'))
+        'requireElectron=0'
+        'versionSource=static'
+        ('downloadUrl=' + $runeSetupUrl)
+    ) -join "`r`n"))
+
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $runeCfg, '--offline')
+    $row = Get-Row $r.map 'opencode'
+    Check ($null -ne $row -and $row['CURRENT'] -eq '2.5.1') ('legacy OpenCode Electron install still detected: ' + $(if ($row) { $row['CURRENT'] } else { 'no row' }))
+    $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'opencode', '--config', $runeCfg)
+    Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('Rune installer upgrade succeeds: ' + $r.map['ERROR'])
+    Check ($r.map['STAGES'] -eq 'verifying,downloading,extracting,backing-up,applying,succeeded') ('Rune upgrade state order: ' + $r.map['STAGES'])
+    Check ($r.map['CURRENT_BEFORE'] -eq '2.5.1') ('Rune upgrade current before: ' + $r.map['CURRENT_BEFORE'])
+    Check ($r.map['CURRENT_AFTER'] -eq '2.6.3') ('Rune upgrade reads opencode-cli.version: ' + $r.map['CURRENT_AFTER'])
+    Check ($r.map['TEMP_CLEANED'] -eq '1') 'Rune upgrade cleans temporary files'
+    Check ((Get-Content -LiteralPath (Join-Path $runeOldDir 'opencode-desktop.exe') -Raw) -eq 'NEW-OPENCODE-DESKTOP') 'Rune launcher extracted'
+    Check ((Get-Content -LiteralPath (Join-Path $runeOldDir 'opencode-desktop.dll') -Raw) -eq 'NEW-OPENCODE-DLL') 'Rune dll extracted'
+    Check ((Get-Content -LiteralPath (Join-Path $runeOldDir 'opencode-cli.version') -Raw).Trim() -eq '2.6.3') 'Rune version file extracted'
+    Check ((Get-Content -LiteralPath (Join-Path $runeOldDir 'i18n\zh-CN.json') -Raw) -eq '{"ok":true}') 'Rune nested payload file extracted'
+    Check ((Get-Content -LiteralPath (Join-Path $runeOldDir 'OpenCode.exe') -Raw) -eq 'OLD-EXE-2.5.1') 'legacy executable preserved during in-place Rune upgrade'
+    Check ((Get-Content -LiteralPath (Join-Path $runeOldDir 'version.dll') -Raw) -eq 'SHIM-ORIGINAL') 'Rune upgrade preserves version.dll'
+    Check ((Get-Content -LiteralPath (Join-Path $runeOldDir 'portable.ini') -Raw) -eq 'PRESERVE_INI') 'Rune upgrade preserves portable.ini'
+    Check ((Get-Content -LiteralPath (Join-Path $runeOldDir 'data\marker.txt') -Raw) -eq 'PRESERVE_DATA') 'Rune upgrade preserves data directory'
+    $leftovers = Get-ChildItem -LiteralPath $tempDir -Filter 'electron-builder-checked-*' -ErrorAction SilentlyContinue
+    Check ($null -eq $leftovers) 'Rune upgrade leaves no electron-builder-checked temp files'
+
+    $runeCfg2 = Join-Path $work 'rune-detect.ini'
+    Write-TextFile $runeCfg2 ((@(
+        '[detect]'
+        'roots='
+        'discover=0'
+        'catalog=0'
+        ''
+        '[software.opencode]'
+        'name=OpenCode Desktop'
+        ('path1=' + (Join-Path $runeOldDir 'opencode-desktop.exe'))
+        ('path2=' + (Join-Path $runeOldDir 'OpenCode.exe'))
+        'requireElectron=0'
+        'versionSource=static'
+        ('downloadUrl=' + $runeSetupUrl)
+    ) -join "`r`n"))
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $runeCfg2, '--offline')
+    Check ((Count-Rows $r.map) -eq 1) ('new and legacy OpenCode executables in one folder yield one row (rows=' + (Count-Rows $r.map) + ')')
+    if ((Count-Rows $r.map) -ge 1) {
+        Check ($r.map['ROW0_EXE'] -like '*\opencode-desktop.exe') ('new Rune executable preferred: ' + $r.map['ROW0_EXE'])
+        Check ($r.map['ROW0_CURRENT'] -eq '2.6.3') ('Rune layout detected without Electron markers: ' + $r.map['ROW0_CURRENT'])
+    }
+
+    # ------------------------------------------------------------------
+    Write-Host "`n== upgrade download: transient HTTP failure is retried =="
+    # ------------------------------------------------------------------
+    $retryDir = Join-Path $apps 'RetryApp'
+    New-FixtureApp $retryDir 'RetryApp.exe' '1.0.0'
+    $retryPort = 0
+    $probeRetry = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $probeRetry.Start()
+    $retryPort = $probeRetry.LocalEndpoint.Port
+    $probeRetry.Stop()
+    $flakyScript = Join-Path $work 'flaky-download.ps1'
+    Write-TextFile $flakyScript @'
+param([int]$Port, [string]$PayloadPath, [string]$RecordFile)
+$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
+$listener.Start()
+try {
+    $hits = 0
+    $deadline = (Get-Date).AddSeconds(40)
+    while ((Get-Date) -lt $deadline) {
+        if (-not $listener.Pending()) { Start-Sleep -Milliseconds 30; continue }
+        $client = $listener.AcceptTcpClient()
+        try {
+            $stream = $client.GetStream()
+            $stream.ReadTimeout = 5000
+            $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::ASCII)
+            $line = $reader.ReadLine()
+            if ($line) {
+                while ($true) {
+                    $h = $reader.ReadLine()
+                    if ($null -eq $h -or $h -eq '') { break }
+                }
+                $hits++
+                Add-Content -LiteralPath $RecordFile -Value ('HIT ' + $hits) -Encoding ASCII
+                if ($hits -eq 1) {
+                    $head503 = "HTTP/1.1 503 Service Unavailable`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+                    $hb503 = [System.Text.Encoding]::ASCII.GetBytes($head503)
+                    $stream.Write($hb503, 0, $hb503.Length)
+                    $stream.Flush()
+                } else {
+                    $bytes = [System.IO.File]::ReadAllBytes($PayloadPath)
+                    $head = "HTTP/1.1 200 OK`r`nContent-Type: application/octet-stream`r`nContent-Length: $($bytes.Length)`r`nConnection: close`r`n`r`n"
+                    $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
+                    $stream.Write($hb, 0, $hb.Length)
+                    $stream.Write($bytes, 0, $bytes.Length)
+                    $stream.Flush()
+                }
+            }
+        } catch {} finally { $client.Close() }
+    }
+} finally { $listener.Stop() }
+'@
+    $retryRecord = Join-Path $work 'flaky-download-requests.txt'
+    $flakyProc = Start-Process -FilePath 'powershell.exe' -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $flakyScript,
+        '-Port', $retryPort, '-PayloadPath', $payload, '-RecordFile', $retryRecord)
+    $retryCfg = Join-Path $work 'retry-download.ini'
+    Write-TextFile $retryCfg ((@(
+        '[detect]'
+        'roots='
+        'discover=0'
+        'catalog=0'
+        ''
+        '[software.retryapp]'
+        'name=RetryApp'
+        ('path1=' + (Join-Path $retryDir 'RetryApp.exe'))
+        'requireElectron=1'
+        'versionSource=static'
+        ('downloadUrl=http://127.0.0.1:' + $retryPort + '/payload.7z')
+    ) -join "`r`n"))
+    try {
+        Start-Sleep -Milliseconds 700
+        $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'retryapp', '--config', $retryCfg, '--no-backup')
+        Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('transient HTTP 503 download is retried: ' + $r.map['ERROR'])
+        Check ($r.map['CURRENT_AFTER'] -eq '2.0.0') ('retried download applies payload: ' + $r.map['CURRENT_AFTER'])
+        $retryHits = if (Test-Path $retryRecord) { @(Get-Content -LiteralPath $retryRecord).Count } else { 0 }
+        Check ($retryHits -ge 2) ('download retry sent another request (hits=' + $retryHits + ')')
+    } finally {
+        if ($flakyProc -and -not $flakyProc.HasExited) { Stop-Process -Id $flakyProc.Id -Force -ErrorAction SilentlyContinue }
+    }
+
+    # ------------------------------------------------------------------
     Write-Host "`n== desktop shortcut for portable-launch.exe =="
     # ------------------------------------------------------------------
     $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'launchapp', '--config', $customCfg, '--no-backup')
@@ -1454,6 +1691,65 @@ try {
         Check ($seen -match 'proxy-test\.invalid/feed\.json') ('HTTP proxy received the feed request: ' + $seen.Trim())
     } finally {
         if ($httpProc -and -not $httpProc.HasExited) { Stop-Process -Id $httpProc.Id -Force -ErrorAction SilentlyContinue }
+    }
+
+    # System proxy mode must resolve the current user's static Windows proxy
+    # (Internet Settings) directly, not a stale auto-proxy cache.  Temporarily
+    # point the current user's proxy at a mock server and restore it afterwards.
+    $sysPort = 0
+    $probeSys = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $probeSys.Start()
+    $sysPort = $probeSys.LocalEndpoint.Port
+    $probeSys.Stop()
+    $sysRecord = Join-Path $work 'proxy-system-requests.txt'
+    $sysProc = Start-Process -FilePath 'powershell.exe' -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $httpProxyScript,
+        '-Port', $sysPort, '-RecordFile', $sysRecord)
+    $inetPath = 'Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+    $inetKey = $null
+    $savedInet = @{}
+    try {
+        Start-Sleep -Milliseconds 800
+        $inetKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($inetPath, $true)
+        Check ($null -ne $inetKey) 'system proxy test can open current user Internet Settings'
+        if ($null -ne $inetKey) {
+            $inetNames = $inetKey.GetValueNames()
+            foreach ($name in @('ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigURL', 'AutoDetect')) {
+                $exists = ($inetNames -contains $name)
+                $kind = [Microsoft.Win32.RegistryValueKind]::String
+                $value = $null
+                if ($exists) {
+                    $kind = $inetKey.GetValueKind($name)
+                    $value = $inetKey.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                }
+                $savedInet[$name] = @{ Exists = $exists; Kind = $kind; Value = $value }
+            }
+            $inetKey.SetValue('ProxyEnable', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+            $inetKey.SetValue('ProxyServer', ('127.0.0.1:' + $sysPort), [Microsoft.Win32.RegistryValueKind]::String)
+            $inetKey.SetValue('ProxyOverride', '', [Microsoft.Win32.RegistryValueKind]::String)
+            $inetKey.SetValue('AutoDetect', 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+            if ($inetNames -contains 'AutoConfigURL') { $inetKey.DeleteValue('AutoConfigURL', $false) }
+
+            $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $proxyCfgEmpty, '--proxy', 'system')
+            Check ($r.exit -eq 0) ('system proxy request succeeds: exit=' + $r.exit)
+            $srow = Get-Row $r.map 'proxyapp'
+            Check ($null -ne $srow -and $srow['LATEST'] -eq '9.9.9') ('system proxy response used for version feed: ' + $(if ($srow) { $srow['LATEST'] } else { 'no row' }))
+            $seenSystem = if (Test-Path $sysRecord) { Get-Content -LiteralPath $sysRecord -Raw } else { '' }
+            Check ($seenSystem -match 'proxy-test\.invalid/feed\.json') ('system proxy received the feed request: ' + $seenSystem.Trim())
+        }
+    } finally {
+        if ($null -ne $inetKey) {
+            foreach ($name in $savedInet.Keys) {
+                $saved = $savedInet[$name]
+                if ($saved.Exists) {
+                    $inetKey.SetValue($name, $saved.Value, $saved.Kind)
+                } else {
+                    $inetKey.DeleteValue($name, $false)
+                }
+            }
+            $inetKey.Close()
+        }
+        if ($sysProc -and -not $sysProc.HasExited) { Stop-Process -Id $sysProc.Id -Force -ErrorAction SilentlyContinue }
     }
 
     $authHttpPort = 0

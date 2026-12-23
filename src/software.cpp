@@ -301,12 +301,27 @@ DetectionConfig BuildDefaultConfig() {
         cfg.software.push_back(e);
     }
 
-    cfg.software.push_back(MakeEntry(
-        L"opencode", L"OpenCode Desktop",
-        both(L"ai.opencode.desktop\\OpenCode.exe", L"Opencode Desktop\\OpenCode.exe"),
-        VersionSourceKind::UrlRedirect,
-        L"https://opencode.ai/update/api/latest/desktop/opencode/opencode-desktop-win-x64.exe",
-        L"https://opencode.ai/update/api/latest/desktop/opencode/opencode-desktop-win-x64.exe"));
+    {
+        // OpenCode Desktop 2.6+ switched to a Rune self-extracting installer whose
+        // layout has opencode-desktop.exe + opencode-cli.version instead of the
+        // Electron OpenCode.exe + resources\app.asar. Keep the old paths so existing
+        // installs are still detected, and do not require Electron markers for the
+        // new layout (detection dedupes both paths in the same directory and prefers
+        // the new executable, which is listed first).
+        SoftwareConfigEntry e = MakeEntry(
+            L"opencode", L"OpenCode Desktop",
+            both(L"ai.opencode.desktop\\opencode-desktop.exe",
+                 L"Opencode Desktop\\opencode-desktop.exe"),
+            VersionSourceKind::UrlRedirect,
+            L"https://opencode.ai/update/api/latest/desktop/opencode/opencode-desktop-win-x64.exe",
+            L"https://opencode.ai/update/api/latest/desktop/opencode/opencode-desktop-win-x64.exe");
+        for (const auto& oldPath :
+             both(L"ai.opencode.desktop\\OpenCode.exe", L"Opencode Desktop\\OpenCode.exe"))
+            AddUniquePath(e.exePaths, oldPath);
+        e.requireElectron = false;
+        e.note = L"兼容 OpenCode 2.6+ Rune 安装包与旧版 Electron 目录";
+        cfg.software.push_back(e);
+    }
 
     {
         // Hermes Desktop is a source checkout plus a locally built desktop app: the
@@ -390,13 +405,26 @@ DetectionConfig BuildDefaultConfig() {
     {
         SoftwareConfigEntry e = MakeEntry(
             L"zed", L"Zed",
-            def(L"Zed\\Zed.exe"),
+            both(L"Zed\\Zed.exe", L"Zed\\Zed.exe"),
             VersionSourceKind::GitHubLatest,
             L"https://github.com/zed-industries/zed/releases/latest", L"");
         e.tagPrefix = L"v";
         e.assetTemplate = L"Zed-x86_64.exe";
         e.requireElectron = false;
-        e.note = L"Zed 的 Windows 官方安装包 Zed-x86_64.exe（NSIS）。";
+        e.note = L"Zed 的 Windows 官方安装包 Zed-x86_64.exe（Inno Setup）。";
+        cfg.software.push_back(e);
+    }
+
+    {
+        SoftwareConfigEntry e = MakeEntry(
+            L"openbitfun", L"OpenBitFun",
+            both(L"OpenBitFun\\openbitfun-desktop.exe", L"OpenBitFun\\openbitfun-desktop.exe"),
+            VersionSourceKind::GitHubLatest,
+            L"https://github.com/openBitFun/OpenBitFun/releases/latest", L"");
+        e.tagPrefix = L"v";
+        e.assetTemplate = L"OpenBitFun-Desktop-{version}-windows-x64.exe";
+        e.requireElectron = false;
+        e.note = L"OpenBitFun 的 Windows x64 官方安装包（Inno Setup），版本/下载地址来自 GitHub releases/latest。";
         cfg.software.push_back(e);
     }
 
@@ -1121,14 +1149,32 @@ int CompareVersions(const std::wstring& a, const std::wstring& b) {
 }
 
 bool LooksLikeVersionToken(const std::wstring& text) {
+    if (text.empty() || text.front() < L'0' || text.front() > L'9') return false;
+    // Pre-release tags such as OpenBitFun's "v2.0.0-preview" carry a SemVer
+    // suffix.  Keep the numeric core strict and accept only an ASCII
+    // alphanumeric/dot/hyphen pre-release suffix after the first '-'.
+    std::wstring core = text;
+    size_t dash = text.find(L'-');
+    if (dash != std::wstring::npos) {
+        core = text.substr(0, dash);
+        std::wstring suffix = text.substr(dash + 1);
+        if (suffix.empty() || suffix.front() == L'.' || suffix.front() == L'-' ||
+            suffix.back() == L'.' || suffix.back() == L'-')
+            return false;
+        for (wchar_t c : suffix) {
+            const bool asciiAlnum = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') ||
+                                    (c >= L'A' && c <= L'Z');
+            if (!asciiAlnum && c != L'.' && c != L'-') return false;
+        }
+    }
     int dots = 0, digits = 0;
-    for (wchar_t c : text) {
+    for (wchar_t c : core) {
         if (c == L'.') ++dots;
         else if (c >= L'0' && c <= L'9') ++digits;
         else return false;
     }
-    return dots >= 1 && digits >= 3 && !text.empty() && text.front() >= L'0' && text.front() <= L'9' &&
-           text.back() >= L'0' && text.back() <= L'9';
+    return dots >= 1 && digits >= 3 && !core.empty() && core.front() >= L'0' && core.front() <= L'9' &&
+           core.back() >= L'0' && core.back() <= L'9';
 }
 
 std::wstring FormatVersionDisplay(const std::wstring& version) {
@@ -1354,8 +1400,49 @@ static std::wstring StampRecordedVersion(const std::wstring& installDir) {
     return std::wstring();
 }
 
+// OpenCode Desktop 2.6+ (Rune layout): opencode-cli.version holds the product
+// version; older Rune builds without it ship version metadata on opencode-desktop.dll.
+// The launcher exe itself carries only the stub's own version (e.g. 1.1.1), so this
+// must be checked before the generic executable-resource fallback.
+static std::wstring RuneOpenCodeVersion(const std::wstring& dir) {
+    std::wstring versionText;
+    std::wstring versionFile = JoinPath(dir, L"opencode-cli.version");
+    if (FileExists(versionFile) && ReadTextFileUtf8(versionFile, versionText)) {
+        std::wstring version = CleanVersionText(Trim(versionText));
+        if (IsVersionText(version) && !IsPlaceholderVersion(version)) return version;
+    }
+    std::wstring dll = JoinPath(dir, L"opencode-desktop.dll");
+    if (FileExists(dll)) {
+        std::wstring version = ExeVersionStringField(dll, L"FileVersion");
+        if (!IsVersionText(version) || IsPlaceholderVersion(version))
+            version = ExeVersionStringField(dll, L"ProductVersion");
+        if (IsVersionText(version) && !IsPlaceholderVersion(version)) return version;
+    }
+    return std::wstring();
+}
+
+// OpenBitFun has no executable version resource and is not Electron: the real
+// product version (including preview suffixes such as "2.0.0-preview") lives in
+// openbitfun-package.json next to openbitfun-desktop.exe.
+static std::wstring OpenBitFunVersion(const std::wstring& dir) {
+    std::wstring version = ReadJsonFirstString(JoinPath(dir, L"openbitfun-package.json"), L"version");
+    if (IsVersionText(version) && !IsPlaceholderVersion(version)) return version;
+    return std::wstring();
+}
+
 std::wstring DetectCurrentVersion(const std::wstring& installDir, const std::wstring& exePath) {
     std::wstring dir = installDir.empty() ? ParentDir(exePath) : installDir;
+
+    // 0) OpenCode Desktop 2.6+ Rune layout: opencode-cli.version (or DLL metadata).
+    //    Checked before Electron package.json because an in-place upgrade keeps the
+    //    old Electron files around.
+    std::wstring runeVersion = RuneOpenCodeVersion(dir);
+    if (!runeVersion.empty()) return runeVersion;
+
+    // 0b) OpenBitFun: openbitfun-package.json carries the product version while
+    //     the executable has no version resource.
+    std::wstring openBitFunVersion = OpenBitFunVersion(dir);
+    if (!openBitFunVersion.empty()) return openBitFunVersion;
 
     // 1) product.json of VS Code based forks: "appVersion" / "productVersion" is the
     //    product version, while package.json/product.json "version" is the bundled

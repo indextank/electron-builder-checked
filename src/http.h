@@ -42,6 +42,8 @@ using DownloadCancelFn = std::function<bool()>;
 struct HttpDownloadResult {
     bool ok = false;
     bool cancelled = false;
+    bool transient = false;      // safe to retry: transient transport/status failure
+    DWORD errorCode = 0;         // WinHTTP transport error, 0 when none
     DWORD status = 0;
     uint64_t bytes = 0;
     uint64_t expected = 0;       // 0 when the server sent no Content-Length
@@ -50,7 +52,9 @@ struct HttpDownloadResult {
 
 // Stream a URL into `destPath` (created/truncated by this call).  The caller owns
 // the file and is responsible for deleting it.  `progress` is invoked from the
-// downloading thread; `cancel` is polled between chunks.
+// downloading thread; `cancel` is polled between chunks.  Transient transport
+// failures and retryable HTTP statuses (408/429/5xx) are retried up to three
+// attempts with a short delay; permanent failures fail immediately.
 bool HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
                       const DownloadProgressFn& progress, const DownloadCancelFn& cancel,
                       HttpDownloadResult& result, int timeoutMs = 30000);
@@ -69,8 +73,9 @@ bool HttpStatusIsTransient(DWORD status);
 // ---------------------------------------------------------------------------
 // Proxy configuration (process-wide, shared by every HTTP entry point above).
 //
-// The default is the Windows system proxy (WinHTTP AUTOMATIC_PROXY: static
-// proxy, PAC or WPAD).  Callers resolve the priority (explicit user setting >
+// The default is the Windows system proxy (resolved live per request from the
+// current user's Internet Settings: PAC, WPAD or static proxy).  Callers
+// resolve the priority (explicit user setting >
 // system proxy) and install the effective configuration once through
 // HttpSetProxyConfig(); detection, version feeds, redirect probes and installer
 // downloads all read that single configuration, so no network path is left

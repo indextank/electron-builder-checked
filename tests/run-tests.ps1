@@ -4,7 +4,9 @@
 param(
     [string]$Installer = "D:\Common\CodeTools\DeepSeek Harness\data\@deepseek-aidsh-desktop-updater\pending\deepseek-harness-0.2.1-rc.5-win-x64.exe",
     [string]$InnoInstaller = "E:\Downloads\CursorUserSetup-x64-3.32.4.exe",
-    [string]$ModernInnoInstaller = "E:\Downloads\CodeBuddy-win32-x64-user-5.0.0.exe",
+    [string]$ModernInnoInstaller = "E:\Downloads\CodeBuddy-win32-x64-user-5.1.0.46905490.exe",
+    [string]$ZedInstaller = "E:\Downloads\Zed-x86_64.exe",
+    [string]$OpenBitFunInstaller = "E:\Downloads\OpenBitFun-Desktop-2.0.0-preview-windows-x64.exe",
     [switch]$Full
 )
 
@@ -121,6 +123,21 @@ if (Test-Path $ModernInnoInstaller) {
     Write-Host "`n(Inno Setup 6.7 installer not found, skipping: $ModernInnoInstaller)"
 }
 
+# --- inspect an Inno Setup 6.7 installer without Electron (OpenBitFun) ------
+if (Test-Path $OpenBitFunInstaller) {
+    Write-Host "`n== inspect Inno Setup 6.7 installer (OpenBitFun) =="
+    $r = Invoke-Cli @('--cli', 'inspect', $OpenBitFunInstaller)
+    Check ($r.exit -eq 0) 'OpenBitFun inspect exit code 0'
+    Check ($r.map['HANDLER'] -eq 'Inno Setup') 'OpenBitFun Inno Setup handler recognized'
+    Check ($r.map['KIND'] -match 'extractable') ('OpenBitFun installer is extractable: ' + $r.map['KIND'])
+    Check ($r.map['ELECTRON'] -eq '0') 'OpenBitFun installer has no Electron payload'
+    Check ($r.map['__raw'] -match 'data version 6\.7\.') 'OpenBitFun Inno 6.7 data version parsed'
+    Check ($r.map['APP_NAME'] -eq 'OpenBitFun') ('OpenBitFun app name: ' + $r.map['APP_NAME'])
+    Check ($r.map['APP_VERSION'] -eq '2.0.0-preview') ('OpenBitFun app version: ' + $r.map['APP_VERSION'])
+} else {
+    Write-Host "`n(Inno Setup 6.7 OpenBitFun installer not found, skipping: $OpenBitFunInstaller)"
+}
+
 # --- inspect installed app exe ---------------------------------------------
 $appExe = 'D:\Common\CodeTools\DeepSeek Harness\DeepSeek Harness.exe'
 if (Test-Path $appExe) {
@@ -193,6 +210,27 @@ if ($Full -and (Test-Path $InnoInstaller)) {
     Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# --- full Inno Setup 6.4.3 extraction (optional) -----------------------------
+if ($Full -and (Test-Path $ZedInstaller)) {
+    Write-Host "`n== full Inno Setup 6.4.3 extraction =="
+    $outDir = Join-Path $work 'out-inno643'
+    $r = Invoke-Cli @('--cli', 'extract', $ZedInstaller, '-o', $outDir, '--engine', 'dll')
+    Check ($r.exit -eq 0) 'Inno 6.4.3: extract exit code 0'
+    Check ($r.map['__raw'] -match 'Inno Setup 6\.4\.3:') 'Inno 6.4.3: data version parsed'
+    Check ($r.map['__raw'] -match 'checksums verified') 'Inno 6.4.3: payload checksums verified'
+    Check (Test-Path (Join-Path $outDir 'Zed.exe')) 'Inno 6.4.3: Zed.exe extracted'
+    Check (Test-Path (Join-Path $outDir 'tools\auto_update_helper.exe')) 'Inno 6.4.3: tools\auto_update_helper.exe extracted'
+    $actualFiles = @(Get-ChildItem $outDir -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+    $expectedFiles = 0
+    $m = [regex]::Match($r.map['__raw'], 'files (\d+), payload')
+    if ($m.Success) { [void][int]::TryParse($m.Groups[1].Value, [ref]$expectedFiles) }
+    Check (($expectedFiles -gt 0) -and ($actualFiles -eq $expectedFiles)) `
+        ('Inno 6.4.3: every payload entry extracted (' + $actualFiles + '/' + $expectedFiles + ')')
+    $scripted = @(Get-ChildItem $outDir -Recurse -File -Filter '*{code$*' -ErrorAction SilentlyContinue)
+    Check ($scripted.Count -eq 0) ('Inno 6.4.3: scripted destination names mapped to the app root (' + $scripted.Count + ' literal)')
+    Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # --- full Inno Setup 6.7 extraction (optional) -----------------------------
 if ($Full -and (Test-Path $ModernInnoInstaller)) {
     Write-Host "`n== full Inno Setup 6.7 extraction =="
@@ -206,6 +244,50 @@ if ($Full -and (Test-Path $ModernInnoInstaller)) {
     # install-directory hint; the upgrade path resolves it (see the README).
     $scripted = @(Get-ChildItem $outDir -Recurse -File -Filter '*{code$*' -ErrorAction SilentlyContinue)
     Check ($scripted.Count -ge 1) ('Inno 6.7: scripted name kept literal without a hint (' + $scripted.Count + ')')
+    # CodeBuddy CN 5.1.0 has two conditional variants per bin entry (an
+    # identity-named one and a WorkBuddy-named one).  Only the first is kept;
+    # the second still occupies the compressed stream between payload files,
+    # which used to make the next file look like an invalid overlapping offset.
+    if ((Split-Path -Leaf $ModernInnoInstaller) -match '^CodeBuddy-win32-x64-user-5\.[1-9]\.') {
+        $cmdLiteral = Join-Path $outDir 'bin\{code$GetBinDirApplicationCmdFilename}'
+        $cliLiteral = Join-Path $outDir 'bin\{code$GetBinDirApplicationFilename}'
+        Check ((Test-Path -LiteralPath $cmdLiteral) -and (Test-Path -LiteralPath $cliLiteral)) `
+            'Inno 6.7: conditional bin entries extracted under their literal scripted names'
+        $cmdText = if (Test-Path -LiteralPath $cmdLiteral) { Get-Content -LiteralPath $cmdLiteral -Raw } else { '' }
+        $cliText = if (Test-Path -LiteralPath $cliLiteral) { Get-Content -LiteralPath $cliLiteral -Raw } else { '' }
+        Check (($cmdText -match '\.\.\\CodeBuddy CN\.exe') -and ($cmdText -notmatch 'WorkBuddy')) `
+            'Inno 6.7: conditional cmd keeps the identity-named launcher'
+        Check (($cliText -match '(?m)^NAME="CodeBuddy CN"\s*$') -and ($cliText -notmatch 'NAME="WorkBuddy Code CN"')) `
+            'Inno 6.7: conditional cli keeps the identity-named variant'
+        $expectedFiles = 0
+        $m = [regex]::Match($r.map['__raw'], 'files (\d+), payload')
+        if ($m.Success) { [void][int]::TryParse($m.Groups[1].Value, [ref]$expectedFiles) }
+        $actualFiles = @(Get-ChildItem $outDir -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+        Check (($expectedFiles -gt 0) -and ($actualFiles -eq $expectedFiles)) `
+            ('Inno 6.7: every payload entry extracted across skipped variants (' + $actualFiles + '/' + $expectedFiles + ')')
+    }
+    Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- full Inno Setup 6.7 extraction without Electron (OpenBitFun) -----------
+if ($Full -and (Test-Path $OpenBitFunInstaller)) {
+    Write-Host "`n== full Inno Setup 6.7 extraction (OpenBitFun) =="
+    $outDir = Join-Path $work 'out-openbitfun'
+    $r = Invoke-Cli @('--cli', 'extract', $OpenBitFunInstaller, '-o', $outDir, '--engine', 'dll')
+    Check ($r.exit -eq 0) 'OpenBitFun extract exit code 0'
+    Check ($r.map['__raw'] -match 'Inno Setup 6\.7\.0:') 'OpenBitFun Inno 6.7.0 data version parsed'
+    Check ($r.map['__raw'] -match 'checksums verified') 'OpenBitFun payload checksums verified'
+    Check (Test-Path (Join-Path $outDir 'openbitfun-desktop.exe')) 'OpenBitFun openbitfun-desktop.exe extracted'
+    Check (Test-Path (Join-Path $outDir 'openbitfun_desktop_lib.dll')) 'OpenBitFun openbitfun_desktop_lib.dll extracted'
+    Check (Test-Path (Join-Path $outDir 'openbitfun-package.json')) 'OpenBitFun openbitfun-package.json extracted'
+    $actualFiles = @(Get-ChildItem $outDir -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+    $expectedFiles = 0
+    $m = [regex]::Match($r.map['__raw'], 'files (\d+), payload')
+    if ($m.Success) { [void][int]::TryParse($m.Groups[1].Value, [ref]$expectedFiles) }
+    Check (($expectedFiles -gt 0) -and ($actualFiles -eq $expectedFiles)) `
+        ('OpenBitFun: every payload entry extracted (' + $actualFiles + '/' + $expectedFiles + ')')
+    $scripted = @(Get-ChildItem $outDir -Recurse -File -Filter '*{code$*' -ErrorAction SilentlyContinue)
+    Check ($scripted.Count -eq 0) ('OpenBitFun: no scripted placeholder file names (' + $scripted.Count + ' literal)')
     Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 

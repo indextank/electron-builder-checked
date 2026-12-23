@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cctype>
 #include <algorithm>
+#include <cwchar>
 
 // ---------------------------------------------------------------------------
 // detection / extraction
@@ -217,6 +218,147 @@ bool InspectInput(const std::wstring& input, SevenZipEngine* z7, PackageInfo& in
     return true;
 }
 
+static bool DirectoryIsEmpty(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW(FixLongPath(JoinPath(dir, L"*")).c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return true;
+    bool empty = true;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        empty = false;
+        break;
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    return empty;
+}
+
+// A tar archive starts with a 512-byte header carrying "ustar" at offset 257
+// and an octal header checksum at offset 148..155 (computed with spaces there).
+static bool LooksLikeTarFile(const std::wstring& path) {
+    HANDLE h = CreateFileW(FixLongPath(path).c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    unsigned char header[512] = {};
+    DWORD read = 0;
+    bool ok = ReadFile(h, header, sizeof(header), &read, nullptr) && read == sizeof(header);
+    CloseHandle(h);
+    if (!ok) return false;
+    if (memcmp(header + 257, "ustar", 5) != 0) return false;
+    unsigned long stored = 0;
+    bool hasDigit = false;
+    for (int i = 148; i < 156; ++i) {
+        unsigned char c = header[i];
+        if (c == ' ' || c == '\0') {
+            if (hasDigit) break;
+            continue;
+        }
+        if (c < '0' || c > '7') return false;
+        stored = stored * 8 + (unsigned long)(c - '0');
+        hasDigit = true;
+    }
+    if (!hasDigit) return false;
+    unsigned long sum = 0;
+    for (int i = 0; i < 512; ++i)
+        sum += (i >= 148 && i < 156) ? (unsigned long)' ' : (unsigned long)header[i];
+    return sum == stored;
+}
+
+// OpenCode Desktop 2.6+ ships a Rune self-extracting installer: a PE with an
+// embedded zstd-compressed tar payload followed by installer metadata. 7-Zip
+// can still extract the zstd stream as a single tar file (it reports a trailing
+// data error after the payload is complete), then extract that tar normally.
+static bool TryExtractRuneInstaller(const std::wstring& input, const std::wstring& outDir,
+                                    Cli7zaEngine* zcli,
+                                    const std::function<void(const std::wstring&)>& log,
+                                    const std::function<void(int)>& progress,
+                                    bool& recognized, std::wstring& error) {
+    recognized = false;
+    Cli7zaEngine local;
+    Cli7zaEngine* engine = zcli ? zcli : &local;
+    if (!engine->Load(error)) {
+        error = L"Rune 解包需要 7za.exe: " + error;
+        return false;
+    }
+    const std::wstring exe = engine->ExePath();
+    if (!engine->IsLoaded()) {
+        error = L"Rune 解包缺少 7za.exe";
+        return false;
+    }
+
+    wchar_t name[96];
+    _snwprintf_s(name, _countof(name), _TRUNCATE, L"rune-%lu-%llu",
+                 GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+    const std::wstring tempDir = JoinPath(SessionEngineDir(), name);
+    if (!MakeDirs(tempDir)) {
+        error = L"Cannot create output directory: " + tempDir;
+        return false;
+    }
+    struct TempCleanup {
+        const std::wstring& dir;
+        ~TempCleanup() { DeleteTreeBestEffort(dir); }
+    } cleanup{tempDir};
+
+    DWORD code = 0;
+    std::wstring runError;
+    std::wstring args = L"x -y -o\"" + tempDir + L"\" \"" + input + L"\"";
+    if (!RunProcess(exe, args, code, runError)) {
+        if (log) log(L"Rune 安装包外层解包未启动: " + runError);
+        return false;
+    }
+    if (code != 0 && code != 1 && code != 2) {
+        if (log) log(L"Rune 安装包外层解包失败，退出码 " + std::to_wstring(code));
+        return false;
+    }
+
+    std::wstring tarPath;
+    int files = 0;
+    bool multiEntry = false;
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW(FixLongPath(JoinPath(tempDir, L"*")).c_str(), &fd);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                multiEntry = true;
+                break;
+            }
+            ++files;
+            tarPath = JoinPath(tempDir, fd.cFileName);
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+    if (multiEntry || files != 1) {
+        if (log) log(L"外层解包未产生单一 tar 载荷，继续按普通安装包处理");
+        return false;
+    }
+    if (!LooksLikeTarFile(tarPath)) {
+        if (log) log(L"外层载荷不是 tar 归档，继续按普通安装包处理");
+        return false;
+    }
+
+    recognized = true;
+    if (log) log(L"识别到 Rune 安装包：内嵌 zstd 压缩的 tar 载荷");
+    if (progress) progress(50);
+    args = L"x -y -o\"" + outDir + L"\" \"" + tarPath + L"\"";
+    code = 0;
+    runError.clear();
+    if (!RunProcess(exe, args, code, runError)) {
+        error = runError;
+        return false;
+    }
+    if (code != 0 && code != 1) {
+        error = L"Rune 安装包 tar 载荷解包失败，退出码 " + std::to_wstring(code);
+        return false;
+    }
+    if (DirectoryIsEmpty(outDir)) {
+        error = L"Rune 安装包 tar 载荷解包结果为空";
+        return false;
+    }
+    if (progress) progress(100);
+    return true;
+}
+
 bool ExtractPackage(const std::wstring& input, const std::wstring& outDir, int engineChoice,
                     SevenZipEngine* z7, Cli7zaEngine* zcli,
                     const std::function<void(const std::wstring&)>& log,
@@ -257,11 +399,32 @@ bool ExtractPackage(const std::wstring& input, const std::wstring& outDir, int e
         if (log) log(L"7za.exe failed, falling back to 7z.dll: " + error);
     }
 
-    if (!z7 || !z7->IsLoaded()) { error = L"7z.dll engine is not loaded"; return false; }
-    if (log) log(L"Using in-process 7z.dll engine...");
-    if (!z7->ExtractAppPayload(input, outDir, report, error)) return false;
-    if (progress) progress(100);
-    return true;
+    bool z7Attempted = false;
+    if (z7 && z7->IsLoaded()) {
+        if (log) log(L"Using in-process 7z.dll engine...");
+        z7Attempted = true;
+        if (z7->ExtractAppPayload(input, outDir, report, error)) {
+            if (progress) progress(100);
+            return true;
+        }
+    }
+
+    // Rune self-extracting installers are not 7z/NSIS archives (OpenCode 2.6+).
+    // Only try when z7.dll left the output directory untouched.
+    bool runeRecognized = false;
+    std::wstring runeError;
+    if (DirectoryIsEmpty(outDir) &&
+        TryExtractRuneInstaller(input, outDir, zcli, log, progress, runeRecognized, runeError)) {
+        if (progress) progress(100);
+        return true;
+    }
+    if (runeRecognized) {
+        if (log) log(L"Rune 安装包解包失败: " + runeError);
+        error = runeError;
+    } else if (!z7Attempted) {
+        error = L"7z.dll engine is not loaded";
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------

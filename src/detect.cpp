@@ -560,10 +560,15 @@ DetectionStatus DetectSoftware(const DetectionConfig& config,
         }
         std::vector<std::wstring> existing;
         std::set<std::wstring> seenPaths;
+        std::set<std::wstring> seenDirs;
         for (const auto& configuredPath : entry.exePaths) {
             std::wstring path = ExpandEnvVars(configuredPath);
             if (!FileExists(path)) continue;
             if (!seenPaths.insert(LowerKey(path)).second) continue;
+            // New and legacy layouts can coexist in one directory after an in-place
+            // upgrade (e.g. OpenCode 2.6+ opencode-desktop.exe next to leftovers of
+            // OpenCode.exe); keep only the first configured executable per directory.
+            if (!seenDirs.insert(LowerKey(ParentDir(path))).second) continue;
             // A leftover partial copy (exe + app.asar without the Chromium runtime)
             // cannot start; listing it would show a second, unupgradable row for the
             // same application.  Mark the directory as handled so discovery does not

@@ -13,8 +13,9 @@
 //     HttpDownloadFile) or explicitly not to (HttpProbeRedirect), so the
 //     Location header of the very first response stays readable.
 //   * Proxy: the effective proxy is a single process-wide setting shared by
-//     every entry point (default: WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, i.e. the
-//     proxy the current user configured in Windows: static proxy, PAC or WPAD).
+//     every entry point (default: the proxy the current user configured in
+//     Windows — PAC, WPAD or static Internet Settings — resolved explicitly per
+//     request so a stale auto-proxy cache cannot keep using an old proxy).
 //     An explicit HTTP proxy uses WinHTTP's named proxy.  WinHTTP has no SOCKS
 //     support, so an explicit SOCKS5 proxy is reached through a small in-process
 //     loopback HTTP proxy that tunnels connections over Winsock; TLS and HTTP
@@ -434,6 +435,235 @@ bool ParseHttpUrl(const std::wstring& url, ParsedUrl& parsed) {
     }
     parsed.target = target;
     return true;
+}
+
+// ------------------------------------------------- Windows system proxy lookup
+
+struct ResolvedSystemProxy {
+    enum class Kind { Direct, Http, Socks5 };
+    Kind kind = Kind::Direct;
+    std::wstring host;
+    unsigned short port = 0;
+    std::wstring bypass;
+};
+
+std::wstring BuildProxyLookupUrl(const ParsedUrl& parsed) {
+    std::wstring url = parsed.secure ? L"https://" : L"http://";
+    url += parsed.host;
+    const INTERNET_PORT defaultPort = parsed.secure ? 443 : 80;
+    if (parsed.port != defaultPort) {
+        url += L":";
+        url += std::to_wstring(static_cast<unsigned>(parsed.port));
+    }
+    url += parsed.target;
+    return url;
+}
+
+bool ParseProxyListEntry(const std::wstring& rawValue, bool socksKey,
+                         const std::wstring& bypass, ResolvedSystemProxy& out) {
+    const std::wstring value = TrimW(rawValue);
+    if (value.empty()) return false;
+    std::wstring spec;
+    if (StartsWithNoCase(value, L"https://")) {
+        // In Windows proxy strings "https=host:port" is an HTTP proxy used for
+        // HTTPS targets (CONNECT), not a TLS connection to the proxy itself.
+        spec = L"http://" + value.substr(8);
+    } else if (StartsWithNoCase(value, L"http://") ||
+               StartsWithNoCase(value, L"socks5://") ||
+               StartsWithNoCase(value, L"socks5h://") ||
+               StartsWithNoCase(value, L"socks://")) {
+        spec = value;
+    } else {
+        spec = (socksKey ? L"socks5://" : L"http://") + value;
+    }
+    HttpProxyConfig parsed;
+    std::wstring parseError;
+    if (!HttpParseProxySpec(spec, parsed, parseError)) return false;
+    if (parsed.mode != HttpProxyMode::Http && parsed.mode != HttpProxyMode::Socks5) {
+        return false;
+    }
+    out.kind = parsed.mode == HttpProxyMode::Socks5
+                   ? ResolvedSystemProxy::Kind::Socks5
+                   : ResolvedSystemProxy::Kind::Http;
+    out.host = parsed.host;
+    out.port = parsed.port;
+    out.bypass = bypass;
+    return true;
+}
+
+// Parses the Internet Settings ProxyServer value.  Formats seen in the wild:
+//   "host:port"
+//   "http=host:port;https=host:port;socks=host:port"
+//   "http://host:port" (some third-party tools write full URLs)
+bool SelectSystemProxySpec(const std::wstring& rawProxy, bool secure,
+                           const std::wstring& bypass, ResolvedSystemProxy& out) {
+    const std::wstring proxy = TrimW(rawProxy);
+    if (proxy.empty()) return false;
+    std::wstring defaultEntry;
+    std::wstring httpEntry;
+    std::wstring httpsEntry;
+    std::wstring socksEntry;
+    bool hasKeyed = false;
+    size_t pos = 0;
+    while (pos <= proxy.size()) {
+        size_t end = proxy.find(L';', pos);
+        if (end == std::wstring::npos) end = proxy.size();
+        const std::wstring item = TrimW(proxy.substr(pos, end - pos));
+        if (!item.empty()) {
+            const size_t eq = item.find(L'=');
+            if (eq == std::wstring::npos) {
+                if (defaultEntry.empty()) defaultEntry = item;
+            } else {
+                hasKeyed = true;
+                const std::wstring key = ToLowerCopy(TrimW(item.substr(0, eq)));
+                const std::wstring val = TrimW(item.substr(eq + 1));
+                if (key == L"http") httpEntry = val;
+                else if (key == L"https") httpsEntry = val;
+                else if (key == L"socks") socksEntry = val;
+            }
+        }
+        if (end == proxy.size()) break;
+        pos = end + 1;
+    }
+    if (!hasKeyed && !defaultEntry.empty()) {
+        return ParseProxyListEntry(defaultEntry, false, bypass, out);
+    }
+    if (secure) {
+        if (!httpsEntry.empty()) return ParseProxyListEntry(httpsEntry, false, bypass, out);
+        if (!httpEntry.empty()) return ParseProxyListEntry(httpEntry, false, bypass, out);
+        if (!socksEntry.empty()) return ParseProxyListEntry(socksEntry, true, bypass, out);
+        if (!defaultEntry.empty()) return ParseProxyListEntry(defaultEntry, false, bypass, out);
+    } else {
+        if (!httpEntry.empty()) return ParseProxyListEntry(httpEntry, false, bypass, out);
+        if (!socksEntry.empty()) return ParseProxyListEntry(socksEntry, true, bypass, out);
+        if (!defaultEntry.empty()) return ParseProxyListEntry(defaultEntry, false, bypass, out);
+    }
+    return false;
+}
+
+void FreeWinHttpProxyInfo(WINHTTP_PROXY_INFO& info) {
+    if (info.lpszProxy) {
+        ::GlobalFree(info.lpszProxy);
+        info.lpszProxy = nullptr;
+    }
+    if (info.lpszProxyBypass) {
+        ::GlobalFree(info.lpszProxyBypass);
+        info.lpszProxyBypass = nullptr;
+    }
+}
+
+// Evaluates the PAC script URL or WPAD auto-detection for one target URL.
+bool QueryAutoProxy(const ParsedUrl& parsed, const std::wstring& autoConfigUrl,
+                    bool autoDetect, const std::wstring& fallbackBypass,
+                    ResolvedSystemProxy& out, bool& resolved) {
+    resolved = false;
+    WinHttpHandle resolver;
+    resolver.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!resolver) {
+        resolver.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    }
+    if (!resolver) return false;
+
+    WINHTTP_AUTOPROXY_OPTIONS options{};
+    if (!autoConfigUrl.empty()) {
+        options.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+        options.lpszAutoConfigUrl = autoConfigUrl.c_str();
+    } else if (autoDetect) {
+        options.dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT;
+        options.dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP |
+                                    WINHTTP_AUTO_DETECT_TYPE_DNS_A;
+    } else {
+        return false;
+    }
+    options.fAutoLogonIfChallenged = TRUE;
+
+    const std::wstring url = BuildProxyLookupUrl(parsed);
+    WINHTTP_PROXY_INFO info{};
+    if (!::WinHttpGetProxyForUrl(resolver.handle, url.c_str(), &options, &info)) {
+        FreeWinHttpProxyInfo(info);
+        return false;
+    }
+    bool applied = false;
+    if (info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && info.lpszProxy &&
+        *info.lpszProxy) {
+        const std::wstring bypass =
+            info.lpszProxyBypass ? info.lpszProxyBypass : fallbackBypass;
+        if (SelectSystemProxySpec(info.lpszProxy, parsed.secure, bypass, out)) {
+            applied = true;
+            resolved = true;
+        }
+    } else if (info.dwAccessType == WINHTTP_ACCESS_TYPE_NO_PROXY ||
+               info.dwAccessType == WINHTTP_ACCESS_TYPE_DEFAULT_PROXY) {
+        // The PAC script answered DIRECT, so do not fall back to a static proxy.
+        out = ResolvedSystemProxy();
+        applied = true;
+        resolved = true;
+    }
+    FreeWinHttpProxyInfo(info);
+    return applied;
+}
+
+// Resolves the current user's system proxy for one request.  The static proxy
+// is read straight from the user's Internet Settings on every request instead
+// of relying on WinHTTP's AUTOMATIC_PROXY cache, which can keep routing through
+// an old port after the proxy client changed its listening port (connection
+// failures with error 12029).
+ResolvedSystemProxy ResolveSystemProxy(const ParsedUrl& parsed) {
+    ResolvedSystemProxy resolved;
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
+    std::wstring autoConfigUrl;
+    std::wstring staticProxy;
+    std::wstring staticBypass;
+    bool autoDetect = false;
+    if (::WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+        autoDetect = ie.fAutoDetect != FALSE;
+        if (ie.lpszAutoConfigUrl) autoConfigUrl = ie.lpszAutoConfigUrl;
+        if (ie.lpszProxy) staticProxy = ie.lpszProxy;
+        if (ie.lpszProxyBypass) staticBypass = ie.lpszProxyBypass;
+    }
+    if (ie.lpszAutoConfigUrl) ::GlobalFree(ie.lpszAutoConfigUrl);
+    if (ie.lpszProxy) ::GlobalFree(ie.lpszProxy);
+    if (ie.lpszProxyBypass) ::GlobalFree(ie.lpszProxyBypass);
+
+    // 1. Configured PAC script.
+    if (!autoConfigUrl.empty()) {
+        bool pacResolved = false;
+        if (QueryAutoProxy(parsed, autoConfigUrl, false, staticBypass, resolved,
+                           pacResolved) && pacResolved) {
+            return resolved;
+        }
+    }
+    // 2. WPAD auto-detection when the user enabled it.
+    if (autoDetect) {
+        bool wpadResolved = false;
+        if (QueryAutoProxy(parsed, L"", true, staticBypass, resolved,
+                           wpadResolved) && wpadResolved) {
+            return resolved;
+        }
+    }
+    // 3. Static proxy from the current user's Internet Settings.
+    if (!staticProxy.empty()) {
+        if (SelectSystemProxySpec(staticProxy, parsed.secure, staticBypass, resolved)) {
+            return resolved;
+        }
+    }
+    // 4. Machine-wide WinHTTP proxy (netsh winhttp set proxy), if any.
+    WINHTTP_PROXY_INFO machine{};
+    if (::WinHttpGetDefaultProxyConfiguration(&machine)) {
+        if (machine.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY &&
+            machine.lpszProxy && *machine.lpszProxy) {
+            const std::wstring bypass =
+                machine.lpszProxyBypass ? machine.lpszProxyBypass : L"";
+            if (SelectSystemProxySpec(machine.lpszProxy, parsed.secure, bypass, resolved)) {
+                FreeWinHttpProxyInfo(machine);
+                return resolved;
+            }
+        }
+        FreeWinHttpProxyInfo(machine);
+    }
+    return ResolvedSystemProxy();
 }
 
 // A colon that is not preceded by a drive letter means "there is a scheme".
@@ -1031,23 +1261,37 @@ bool OpenGet(const ParsedUrl& parsed, bool followRedirects, int timeoutMs,
         return false;
     };
     const HttpProxyConfig proxy = HttpGetProxyConfig();
+    std::wstring proxyName;
+    std::wstring proxyBypass;
+    bool useNamedProxy = false;
     if (proxy.mode == HttpProxyMode::System) {
-        // Follow the proxy the user configured in Windows (static proxy, PAC or
-        // WPAD).  DEFAULT_PROXY only applies the machine-wide WinHTTP setting,
-        // which is "direct access" by default; hosts that are only reachable
-        // through the system proxy (GitHub behind a local proxy, for example)
-        // then time out intermittently.
-        request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-        if (!request.session) {
-            // Windows 8.0 and older reject the automatic access type.
-            request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-            if (!request.session) return fail(::GetLastError());
+        // Resolve the current user's Windows proxy live for every request
+        // (PAC / WPAD / static Internet Settings).  This honors the user's
+        // static proxy immediately and cannot stay pinned to a stale port in
+        // WinHTTP's auto-proxy cache (which surfaced as 12029 failures).
+        const ResolvedSystemProxy system = ResolveSystemProxy(parsed);
+        if (system.kind == ResolvedSystemProxy::Kind::Http) {
+            HttpProxyConfig resolvedHttp;
+            resolvedHttp.mode = HttpProxyMode::Http;
+            resolvedHttp.host = system.host;
+            resolvedHttp.port = system.port;
+            proxyName = HttpProxyEndpoint(resolvedHttp);
+            proxyBypass = system.bypass;
+            useNamedProxy = true;
+        } else if (system.kind == ResolvedSystemProxy::Kind::Socks5) {
+            auto bridge = std::make_unique<Socks5Bridge>(system.host, system.port, L"", L"");
+            std::wstring bridgeError;
+            if (!bridge->Start(bridgeError)) {
+                request.errorCode = ERROR_WINHTTP_CANNOT_CONNECT;
+                error = bridgeError;
+                return false;
+            }
+            proxyName = L"127.0.0.1:" + std::to_wstring(bridge->Port());
+            proxyBypass = system.bypass;
+            request.socksBridge = std::move(bridge);
+            useNamedProxy = true;
         }
-    } else {
-        std::wstring proxyName;
-        if (proxy.mode == HttpProxyMode::Socks5) {
+    } else if (proxy.mode == HttpProxyMode::Socks5) {
             auto bridge = std::make_unique<Socks5Bridge>(proxy.host, proxy.port,
                                                         proxy.username, proxy.password);
             std::wstring bridgeError;
@@ -1058,13 +1302,23 @@ bool OpenGet(const ParsedUrl& parsed, bool followRedirects, int timeoutMs,
             }
             proxyName = L"127.0.0.1:" + std::to_wstring(bridge->Port());
             request.socksBridge = std::move(bridge);
-        } else {
-            proxyName = HttpProxyEndpoint(proxy);
-        }
-        // Named proxy: WinHTTP bypass list is empty, so every request (including
-        // loopback targets in tests) goes through the configured proxy.
+            useNamedProxy = true;
+    } else {
+        proxyName = HttpProxyEndpoint(proxy);
+        useNamedProxy = true;
+    }
+    if (useNamedProxy) {
+        // Explicit proxies have an empty bypass list (every target, including
+        // loopback test servers, goes through the proxy); system proxies keep
+        // the user's ProxyOverride bypass rules.
+        const wchar_t* bypass = proxyBypass.empty() ? WINHTTP_NO_PROXY_BYPASS
+                                                    : proxyBypass.c_str();
         request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-                                            proxyName.c_str(), WINHTTP_NO_PROXY_BYPASS, 0));
+                                            proxyName.c_str(), bypass, 0));
+        if (!request.session) return fail(::GetLastError());
+    } else {
+        request.session.Reset(::WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
         if (!request.session) return fail(::GetLastError());
     }
 
@@ -1257,11 +1511,14 @@ bool DownloadHttp(const ParsedUrl& parsed, const std::wstring& destPath,
     std::wstring error;
     if (!OpenGet(parsed, /*followRedirects=*/true, timeoutMs, request, error)) {
         result.error = error;
+        result.errorCode = request.errorCode;
+        result.transient = HttpErrorIsTransient(request.errorCode);
         return false;
     }
     result.status = request.status;
     if (request.status < 200 || request.status >= 300) {
         result.error = L"HTTP 状态 " + std::to_wstring(request.status);
+        result.transient = HttpStatusIsTransient(request.status);
         return false;
     }
 
@@ -1294,6 +1551,8 @@ bool DownloadHttp(const ParsedUrl& parsed, const std::wstring& destPath,
             const DWORD code = ::GetLastError();
             if (code == ERROR_HANDLE_EOF) break;
             result.error = HttpTransportError(code);
+            result.errorCode = code;
+            result.transient = HttpErrorIsTransient(code);
             failed = true;
             break;
         }
@@ -1329,6 +1588,7 @@ bool DownloadHttp(const ParsedUrl& parsed, const std::wstring& destPath,
     if (total > 0 && received < total) {
         result.error = L"下载不完整：已接收 " + std::to_wstring(received) + L" / " +
                        std::to_wstring(total) + L" 字节";
+        result.transient = true;
         DeletePartial(destPath);
         result.ok = false;
         return false;
@@ -1661,8 +1921,37 @@ bool HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
             result.error = L"下载地址无效：" + url;
             return false;
         }
-        return DownloadHttp(parsed, destPath, progress, cancel, result, timeoutMs,
-                            createdPartial);
+        constexpr int kMaxDownloadAttempts = 3;
+        constexpr int kRetryDelayStepMs = 100;
+        for (int attempt = 1; ; ++attempt) {
+            result = HttpDownloadResult();
+            createdPartial = false;
+            if (DownloadHttp(parsed, destPath, progress, cancel, result, timeoutMs,
+                             createdPartial)) {
+                return true;
+            }
+            if (result.cancelled || !result.transient ||
+                attempt >= kMaxDownloadAttempts) {
+                return false;
+            }
+            // Back off briefly before retrying a transient failure, but keep
+            // polling cancellation so the user can stop the download promptly.
+            const int delayMs = 400 * attempt;
+            bool cancelledDuringDelay = false;
+            for (int waited = 0; waited < delayMs; waited += kRetryDelayStepMs) {
+                if (IsCancelled(cancel)) {
+                    cancelledDuringDelay = true;
+                    break;
+                }
+                ::Sleep(kRetryDelayStepMs);
+            }
+            if (cancelledDuringDelay) {
+                if (createdPartial) DeletePartial(destPath);
+                result = HttpDownloadResult();
+                result.cancelled = true;
+                return false;
+            }
+        }
     } catch (...) {
         // Highest-severity guard: never leak a half-written file to the caller.
         if (createdPartial) DeletePartial(destPath);

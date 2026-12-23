@@ -2,6 +2,64 @@
 
 本项目遵循语义化版本；版本号以 package.json 的 version 为唯一来源。
 
+## [1.10.0] - 2026-12-21
+
+### Added
+
+- feat: 新增内置 OpenBitFun 条目（`openbitfun`，安装程序 `openbitfun-desktop.exe`，默认安装目录与 `D:\Common\CodeTools\OpenBitFun` 便携目录均可识别，不强制 Electron 特征）。当前版本读取安装目录 `openbitfun-package.json` 的 `version`（如 `2.0.0-preview`）；在线来源使用官方 `https://github.com/openBitFun/OpenBitFun/releases/latest`，tag 前缀 `v`，资源模板 `OpenBitFun-Desktop-{version}-windows-x64.exe`（官方 Inno Setup 6.7.0 安装包）。实测官方最新版 2.0.0-preview 在线下载、Inno 解包（171 个文件、287.9 MB，逐文件校验通过）、覆盖以 1.0.0 模拟的便携副本后刷新为 2.0.0-preview，`portable-launch.exe` 与 `portable.ini` 保留。
+- feat: GitHub `releases/latest` 的 tag 版本解析支持 semver 预发布后缀（如 `v2.0.0-preview` → `2.0.0-preview`），不再对这类官方预发布 tag 报“无法解析版本号”。
+
+### Other
+
+- tests: `tests\run-tests.ps1` 新增 `-OpenBitFunInstaller`（默认 `E:\Downloads\OpenBitFun-Desktop-2.0.0-preview-windows-x64.exe`，缺失时跳过）：7 项 Inno 6.7 非 Electron 安装包检测（退出码、处理器、可解包、`ELECTRON=0`、数据版本、应用名与版本），`-Full` 时追加 8 项完整解包断言（退出码、数据版本、校验和、关键文件、载荷条目数 171、无字面 `{code$` 文件名）。五个安装包（DeepSeek Harness、Cursor、CodeBuddy CN 5.1.0、Zed 1.33.0、OpenBitFun 2.0.0-preview）均存在并加 `-Full` 时本机共 68 项通过。`tests\run-software-tests.ps1` 追加 OpenBitFun 默认便携目录条件断言（3 项）、内置条目与版本读取离线断言（6 项）、GitHub 预发布 tag 与在线版本源断言（5 项）；本机离线 411 项 / `-Online` 462 项通过。
+- docs: README 补充 OpenBitFun 的检测、升级源、测试计数，以及其 `portable-launch.exe` + 目录联接 + `OPENBITFUN_USER_ROOT` / `OPENBITFUN_HOME` 便携示例；说明其内置 Windows 自更新会整目录替换安装位置，需关闭 `app.auto_update` 后由本工具升级。
+
+## [1.9.0] - 2026-12-21
+
+### Added
+
+- feat: 支持 Inno Setup 6.4.2 / 6.4.3 数据版本：解析 6.4.2 新增的 `CloseApplicationsFilterExcludes` 头部字符串，以及 6.4.3 将位置记录 flags 缩减为 5 个布尔值并移除 `Sign` 字节后的布局。Zed 1.33.0 官方安装包（Inno Setup 6.4.3，LZMA，9 个文件 / 279.0 MB 载荷）现可被检测、完整解包并应用到便携目录；实测逐文件校验通过，`--cli apply`、软件升级与重试复用安装包均成功。
+- feat: 内置 Zed 条目在原有默认安装位置之外补充便携路径 `D:\Common\CodeTools\Zed\Zed.exe`，并更正安装包说明为 Inno Setup。在线来源沿用 GitHub `zed-industries/zed` 的 `releases/latest`（tag 前缀 `v`，资源模板 `Zed-x86_64.exe`）并实测识别 1.33.0；应用升级后保留 `version.dll`、`portable-launch.exe`、`portable.ini`，并按既有规则创建指向 `portable-launch.exe` 的桌面快捷方式。
+
+### Other
+
+- tests: `tests\run-tests.ps1` 新增 `-ZedInstaller` 参数（默认 `E:\Downloads\Zed-x86_64.exe`，文件不存在时跳过）：追加 2 项 Inno 6.4.3 检测，以及 `-Full` 时 5 项解包断言（数据版本、退出码、逐文件校验、关键载荷文件、全部载荷条目已提取且无字面 `{code$` 文件名）。`tests\run-software-tests.ps1` 为便携目录的 Zed 默认检测追加 3 项条件断言。四个测试安装包（DeepSeek Harness、Cursor、CodeBuddy CN、Zed）均存在并加 `-Full` 时 `run-tests.ps1` 共 53 项通过；`run-software-tests.ps1` 离线 402 项 / `-Online` 448 项通过。
+- docs: README 补充 Inno 6.4.2 / 6.4.3 的字段差异、Zed 便携安装与用户数据重定向（`version.dll` 目录联接 + `portable-launch.exe`）说明，并更新测试计数与安装包参数。
+
+## [1.8.3] - 2026-12-21
+
+### Fixed
+
+- fix: 修复 Inno Setup 6.7.0 安装包含条件重复 `[Files]` 条目时，解包报“文件数据偏移无效或发生重叠”并导致 CodeBuddy CN 升级失败的问题。CodeBuddy CN 5.1.0 的 `bin\buddycn.cmd` 与 `bin\buddycn` 各有两个分别以 `UsesIdentityExeName` / `UsesDisplayNameExeName` 为条件的变体；首个变体之后仍夹着被跳过变体的压缩数据，而 `ChunkSink::Write` 在等待下一个有效条目时会把本次写入的剩余字节整体当作末尾无用数据跳过，导致读取位置越过下一个条目的偏移。现在等待期间只按跳过的长度消耗字节，仅在没有后续条目时丢弃剩余字节；两个变体仍保留首个（与现有安装目录一致的 Identity 命名）。实测 CodeBuddy CN 5.1.0 的 12,081 个文件 / 1.04 GB 完整解包并逐文件校验通过，旧版 5.0.0 便携目录升级后保留 `CodeBuddy CN.exe` 与便携文件并更新为 5.1.0。
+
+### Other
+
+- tests: `tests\run-tests.ps1` 更新默认现代 Inno 安装包为 CodeBuddy CN 5.1.0，并在 `-Full` 解包检查中新增 4 个断言：条件变体仍以字面脚本名解包、cmd / cli 保留 Identity 命名变体、实际文件数与安装包清单一致。`run-tests.ps1 -Full` 29 项通过（含 6.7.0 完整解包），`run-software-tests.ps1` 离线 401 项通过。
+- docs: README 补充 Inno 6.7 条件重复条目的解包与命名保留行为，更新 CodeBuddy CN 5.1.0 实测说明与测试计数。
+
+## [1.8.2] - 2026-12-18
+
+### Fixed
+
+- fix: 软件检测与升级支持 OpenCode Desktop 2.6+ 的 Rune 自解压安装包（PE 内嵌 zstd 压缩的 tar 载荷，尾部附带安装器元数据，7z.dll 无法直接打开）。当 7z.dll 解包失败且输出目录为空时，使用会话临时目录释放的内置 `7za.exe` 先提取内嵌 tar 再解包到目标目录（外层因尾部元数据返回退出码 2 时以提取出有效 tar 为准），临时目录随会话清理；解决 OpenCode 升级报“解包失败，便携目录未改动：无法作为 7z / NSIS 归档打开”的问题。
+- fix: OpenCode Desktop 内置条目兼容新旧布局：检测路径新增 `opencode-desktop.exe` 并保留旧版 `OpenCode.exe` 路径，不再强制要求 Electron 特征；同一安装目录同时存在新旧可执行文件时只列一行且优先使用新启动器；当前版本优先读取 Rune 布局的 `opencode-cli.version`（缺失时读 `opencode-desktop.dll` 版本资源），避免被旧 Electron 文件或启动器自带的 stub 版本误导。
+
+### Other
+
+- tests: 新增合成 Rune 自解压安装包（zstd + tar + 尾部元数据）的离线升级与检测断言：升级成功、版本刷新为 2.6.3、新的启动器/DLL/版本文件/子目录载荷被复制、旧便携文件与 `data\` 保留、临时目录清理、新旧可执行文件去重偏好；软件测试 381 → 401 项（离线）/ 427 → 447 项（`-Online`）。
+- docs: README 补充 Rune 自解压安装包解包流程与 OpenCode 新旧布局检测/版本读取说明。
+
+## [1.8.1] - 2026-12-18
+
+### Fixed
+
+- fix: 系统代理改为每次请求从当前用户 Windows Internet Settings 实时解析（PAC 脚本 → 启用时的 WPAD 自动检测 → 静态代理 → 机器级 WinHTTP 代理，静态代理支持 `host:port` 与 `http=...;https=...;socks=...` 键值格式并保留 `ProxyOverride` 绕过列表），不再依赖 WinHTTP `AUTOMATIC_PROXY` 缓存；修复代理客户端更换监听端口或更新系统代理设置后，检测与升级仍访问旧端口导致 `12029 无法连接到服务器` 的问题。
+- fix: HTTP 下载遇到临时性传输错误（超时、连接失败/重置、DNS 异常、下载中断）或可重试状态码（408/429/5xx）时自动退避重试，最多 3 次并继续响应取消；解决升级下载偶发 `12029` 时直接失败、只能手工重试的问题。
+
+### Other
+
+- tests: 新增离线断言：临时将当前用户系统代理指向本地模拟代理并验证 `--proxy system` 的版本查询确实经过该代理（结束后恢复注册表原值）；用本地偶发 503 服务器验证升级下载自动重试并成功应用；软件测试 374 → 381 项（离线）/ 420 → 427 项（`-Online`）。
+- docs: README 补充系统代理实时解析与升级下载临时故障重试说明。
 ## [1.8.0] - 2026-12-15
 
 ### Added

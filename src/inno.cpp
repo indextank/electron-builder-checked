@@ -365,6 +365,8 @@ const KnownVersion kVersions[] = {
     { "Inno Setup Setup Data (6.3.0)", Ver(6, 3, 0), true },
     { "Inno Setup Setup Data (6.4.0)", Ver(6, 4, 0), true },
     { "Inno Setup Setup Data (6.4.0.1)", Ver(6, 4, 0, 1), true },
+    { "Inno Setup Setup Data (6.4.2)", Ver(6, 4, 2), true },
+    { "Inno Setup Setup Data (6.4.3)", Ver(6, 4, 3), true },
     { "Inno Setup Setup Data (6.7.0)", Ver(6, 7, 0), true },
 };
 
@@ -803,6 +805,7 @@ bool ParseSetup(const std::vector<unsigned char>& headerBlock,
     if (ge(5, 5, 6)) skip();                                         // SetupMutex
     if (ge(5, 6, 1)) { skip(); skip(); }                             // ChangesEnvironment, ChangesAssociations
     if (ge(6, 3, 0)) { skip(); skip(); }                             // ArchitecturesAllowed, ArchitecturesInstallIn64BitMode
+    if (ge(6, 4, 2)) skip();                                         // CloseApplicationsFilterExcludes
     if (ge(5, 2, 5)) { skip(); skip(); skip(); }                     // LicenseText, InfoBeforeText, InfoAfterText
     if (ge(5, 2, 1) && !ge(5, 3, 10)) skip();                        // UninstallerSignature
     if (ge(5, 2, 5)) skip();                                         // CompiledCodeText
@@ -1084,17 +1087,27 @@ bool ParseSetup(const std::vector<unsigned char>& headerBlock,
     // ---- file locations (second block) -------------------------------------------
     Reader r2(locationBlock.data(), locationBlock.size());
     SetBuilder l;
-    l(); l();                                       // VersionInfoValid, VersionInfoNotValid
-    l(ge(2, 0, 17) && !ge(4, 0, 1));                // BZipped
-    unsigned timestampUtc = l(ge(4, 0, 10));
-    l(ge(4, 1, 0));                                 // IsUninstallerExe
-    unsigned callOptimized = l(ge(4, 1, 8));
-    l(ge(4, 2, 0));                                 // Touch
-    unsigned chunkEncrypted = l(ge(4, 2, 2));
-    unsigned chunkCompressed = l(ge(4, 2, 5));
-    l(ge(5, 1, 13));                                // SolidBreak
-    l(ge(5, 5, 7) && !ge(6, 3, 0));                 // Sign
-    l(ge(5, 5, 7) && !ge(6, 3, 0));                 // SignOnce
+    unsigned timestampUtc, callOptimized, chunkEncrypted, chunkCompressed;
+    if (ge(6, 4, 3)) {
+        // 6.4.3 reduced the location flags to these five and also dropped Sign.
+        l();                                         // VersionInfoValid
+        timestampUtc = l(true);                      // TimeStampInUTC
+        callOptimized = l(true);                     // CallInstructionOptimized
+        chunkEncrypted = l(true);                    // ChunkEncrypted
+        chunkCompressed = l(true);                   // ChunkCompressed
+    } else {
+        l(); l();                                    // VersionInfoValid, VersionInfoNotValid
+        l(ge(2, 0, 17) && !ge(4, 0, 1));             // BZipped
+        timestampUtc = l(ge(4, 0, 10));
+        l(ge(4, 1, 0));                              // IsUninstallerExe
+        callOptimized = l(ge(4, 1, 8));
+        l(ge(4, 2, 0));                              // Touch
+        chunkEncrypted = l(ge(4, 2, 2));
+        chunkCompressed = l(ge(4, 2, 5));
+        l(ge(5, 1, 13));                             // SolidBreak
+        l(ge(5, 5, 7) && !ge(6, 3, 0));              // Sign
+        l(ge(5, 5, 7) && !ge(6, 3, 0));              // SignOnce
+    }
     out.locations.resize(counts[8]);
     for (Location& loc : out.locations) {
         loc.firstSlice = r2.U32();
@@ -1117,7 +1130,7 @@ bool ParseSetup(const std::vector<unsigned char>& headerBlock,
         loc.fileTime = r2.U64();                    // SourceTimeStamp
         r2.U32(); r2.U32();                         // FileVersionMS, FileVersionLS
         uint64_t flags = ReadSet(r2, l.elements);
-        if (ge(6, 3, 0)) r2.U8();                   // Sign
+        if (ge(6, 3, 0) && !ge(6, 4, 3)) r2.U8();   // Sign (removed in 6.4.3)
         if (!r2.ok()) return false;
         loc.timestampUtc = timestampUtc != kAbsent && ((flags >> timestampUtc) & 1);
         loc.callOptimized = callOptimized != kAbsent && ((flags >> callOptimized) & 1);
@@ -1630,10 +1643,10 @@ bool InnoEngine::Open(const std::wstring& path, SevenZipEngine* codecs, const Lo
     ParseVersionNumber(id, parsed);
     _info.version = parsed ? VersionText(parsed) : U82W(idText);
     if (!known) {
-        return unsupported(L"不支持的数据版本，当前支持 Inno Setup 4.0.0 - 6.4.1 与 6.7.0");
+        return unsupported(L"不支持的数据版本，当前支持 Inno Setup 4.0.0 - 6.4.3 与 6.7.0");
     }
     if (known->value < kMinVersion || known->value > kMaxVersion) {
-        return unsupported(L"数据版本过旧，当前支持 Inno Setup 4.0.0 - 6.4.1 与 6.7.0");
+        return unsupported(L"数据版本过旧，当前支持 Inno Setup 4.0.0 - 6.4.3 与 6.7.0");
     }
 
     // 6.5 and later moved the first compressed block behind the setup encryption
@@ -1720,8 +1733,10 @@ bool InnoEngine::Open(const std::wstring& path, SevenZipEngine* codecs, const Lo
         file.size = _locations[(size_t)file.location].originalSize;
         if (script) scripted++;
         if (_locations[(size_t)file.location].encrypted) unsupportedEncryption = true;
-        // Several conditional entries may name the same file. Keep the first;
-        // byte-identical duplicates and language variants need no extra copy.
+        // Several conditional entries may name the same file. Keep the first
+        // (the identity-named variant an existing installation selects on
+        // upgrade) and do not write the other variants; their bytes still
+        // occupy the compressed stream and are skipped by ChunkSink::Write.
         std::wstring key = Lower(rel);
         if (destinations.find(key) != destinations.end()) { file.relPath.clear(); continue; }
         destinations[key] = destinations.size();
@@ -1938,18 +1953,22 @@ bool ChunkSink::Write(const unsigned char* data, uint32_t size) {
         if (!StartReadyItems()) return false;
         if (!_active) {
             if (!size) break;
-            _position += size;   // unused bytes at the end of the chunk
-            break;
-        }
-        const Location& loc = _locations[_items[_next].location];
-        if (loc.chunkSuboffset > _position) {
-            uint64_t gap = loc.chunkSuboffset - _position;
+            if (_next >= _items.size()) {
+                _position += size;   // unused bytes at the end of the chunk
+                break;
+            }
+            // Another file follows, but the stream has a stretch of data
+            // belonging to entries this extractor does not write (for example
+            // conditional or delete-after-install entries). Consume it so the
+            // next file starts at its recorded chunkSuboffset.
+            uint64_t gap = _locations[_items[_next].location].chunkSuboffset - _position;
             uint32_t n = (uint32_t)std::min<uint64_t>(gap, size);
             _position += n;
             data += n;
             size -= n;
             continue;
         }
+        const Location& loc = _locations[_items[_next].location];
         uint64_t left = loc.originalSize - _itemWritten;
         uint32_t n = (uint32_t)std::min<uint64_t>(left, size);
         if (!Process(data, n)) return false;
