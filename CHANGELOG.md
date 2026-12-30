@@ -2,6 +2,20 @@
 
 本项目遵循语义化版本；版本号以 package.json 的 version 为唯一来源。
 
+## [1.11.0] - 2026-12-26
+
+### Added
+
+- feat: 新增内置软件条目 `chatgpt`（ChatGPT / OpenAI.Codex Windows 桌面版）。除常见安装位置外，识别本机便携布局 `D:\Common\CodeTools\ChatGPT-Portable\app\ChatGPT.exe`；当前版本读取 `resources\owl-app.ini` 的 `[Owl] AppVersion`（本机实测 `26.1218.51550`），不使用可能仍是 Electron 基线的 `package.json` 版本。
+- feat: 新增版本来源 `versionSource=windows-store-msix`（配置字段 `versionUrl`、`releaseFeedUrl`、`architecture`；CLI 输出 `ROWn_SOURCE=windows-store-msix`）。它读取官方 `windows-store-update.json` 的 `releaseVersion`/`buildVersion`，并用 `windows-release.json` 的 `packageVersion` 交叉核对，再从 `packages[]` 按 `architecture`（默认 `x64`）取官方 MSIX `downloadUrl`。最新版本以 `releaseVersion` 为准（本机当前 `26.1218.51550`，MSIX 包构建号 `26.1218.6710.0` 更高但不是新版本，因此正确判定“已是最新”）；清单失败、构建号不一致或缺少架构包时最新版本保持“未知”、下载地址为空并报告原因。
+- feat: 内置 7z.dll 增加 ZIP/MSIX 处理器（`CLSID_CFormatZip`，`--cli inspect` 显示 `HANDLER=ZIP/MSIX`、`KIND=ZIP/MSIX archive (extractable)`）。官方 MSIX 是 ZIP 容器，原实现只尝试 7z / NSIS 处理器会报“无法作为 7z / NSIS 归档打开”；现在可直接解包并保留既有 7z / NSIS 行为。软件升级对 MSIX 自动定位解包结果内的 `app\ChatGPT.exe` 作为载荷根，只把 `app\` 下的程序本体覆盖到便携目录的 `app\`，不复制顶层 `AppxManifest.xml`/`AppxSignature.p7x`/`AppxBlockMap.xml`/`[Content_Types].xml` 等元数据，不产生 `app\app\` 嵌套，并保留便携层的 `version.dll`、`portable.ini`、`portable-launch.exe` 与用户数据。
+- 验证：本机真实官方 `ChatGPT-x64-26.1218.6710.0.msix`（855,231,348 字节）用内置引擎完整解包成功（约 40 秒，3530 个条目；`app\` 载荷 3404 个文件、1,938,567,887 字节，`owl-app.ini` 的 `AppVersion` 仍为 `26.1218.51550`，`AppxManifest.xml` 的 Identity 为 `OpenAI.Codex` / x64 / `26.1218.6710.0`）。对真实便携路径的在线检测：当前 `26.1218.51550`、最新 `26.1218.51550`、`SOURCE=windows-store-msix`、`STATUS=up-to-date`、下载地址 `https://persistent.oaistatic.com/codex-app-prod/releases/26.1218.6710.0/ChatGPT-x64.msix`。未覆盖本机现有便携目录。
+
+### Other
+
+- tests: `tests\run-software-tests.ps1` 新增 ChatGPT 内置目录（INI 只覆盖 `path1`）、`owl-app.ini` 版本读取、两份官方式清单 fixture、x64/arm64 包选择、同 `releaseVersion` 不误报升级、缺少 x64 包与构建号不一致保护，以及合成 MSIX 升级（顶层包元数据不落入 `app\`、不嵌套 `app\app\`、程序与 `owl-app.ini` 被替换、用户数据/现有 `version.dll`/`portable.ini`/外层启动器保留、升级后版本刷新且再次检测为已是最新）。`-Online` 额外校验 ChatGPT 官方清单最新版本、官方 x64 MSIX 地址可达且动作与展示版本一致。本机离线 444 项、`-Online` 500 项全部通过；`tests\run-tests.ps1` 的 27 项基础检查通过。
+- docs: README 补充 `windows-store-msix` 配置语义、ChatGPT 内置条目、便携布局/版本语义/MSIX 升级流程与只读配置示例，并更新测试计数。
+
 ## [1.10.0] - 2026-12-21
 
 ### Added

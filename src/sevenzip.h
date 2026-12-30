@@ -27,6 +27,7 @@ public:
 struct DetectInfo {
     bool opened = false;
     bool handler7z = false;          // opened directly by the 7z format handler
+    bool zipArchive = false;         // opened by the ZIP handler (also used by MSIX packages)
     bool nsisWrapper = false;        // electron-builder NSIS installer with embedded app-*.7z
     bool looksElectron = false;      // listing contains Electron payload markers
     bool hasAppPayload = false;      // found app-64.7z / app-32.7z / app-arm64.7z

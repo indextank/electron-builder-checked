@@ -837,7 +837,19 @@ UpgradeResult RunSoftwareUpgrade(const UpgradeRequest& req,
     ProgressFn applyProgress = [&](int pct) {
         if (onState) onState(result.state, pct);
     };
-    if (!ApplyExtracted(result.extractDir, req.row.portableDir, true, req.backup, log, applyProgress,
+    // An MSIX/AppX archive contains package metadata (AppxManifest.xml, signature,
+    // block map, resources) at its root and the actual desktop program under app\.
+    // The portable target is the program directory itself, so only that payload
+    // folder may be merged into it.
+    std::wstring applySource = result.extractDir;
+    if (FileExists(JoinPath(result.extractDir, L"AppxManifest.xml"))) {
+        std::wstring msixPayload = JoinPath(result.extractDir, L"app");
+        if (DirExists(msixPayload)) {
+            applySource = msixPayload;
+            if (log) log(L"[升级] 识别为 MSIX 软件包，仅应用 app\\ 程序负载: " + applySource);
+        }
+    }
+    if (!ApplyExtracted(applySource, req.row.portableDir, true, req.backup, log, applyProgress,
                         applyError, phase)) {
         std::wstring backupDir = req.backup ? FindLatestBackupDir(req.row.portableDir) : std::wstring();
         result.backupDir = backupDir;

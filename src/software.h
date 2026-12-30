@@ -69,6 +69,7 @@ enum class VersionSourceKind {
     UrlRedirect,    // 下载地址重定向后从文件名/路径解析版本
     GitHubLatest,   // GitHub releases/latest 重定向到 tag，再拼下载地址
     WebDownloadLinks, // 版本页面（官网）内嵌下载链接，按链接模板取最高版本
+    WindowsStoreMsix, // Microsoft Store 更新清单给版本，官方 MSIX 发布清单按架构给下载地址
 };
 
 // Machine tokens used by the CLI and tests (ASCII, stable).
@@ -115,6 +116,8 @@ struct SoftwareConfigEntry {
     std::wstring downloadUrl;                  // 固定地址（Static 时直接用）
     std::wstring tagPrefix;                    // GitHub tag 前缀，如 "v" / "kimi-code-desktop@"
     std::wstring assetTemplate;                // GitHub 资产名，可含 {version}
+    std::wstring releaseFeedUrl;               // WindowsStoreMsix：官方 MSIX 发布清单地址
+    std::wstring architecture = L"x64";        // WindowsStoreMsix：从发布清单 packages[] 选择的架构
     std::wstring note;                         // 说明（配置注释）
     // How an upgrade is performed.  FileCopy downloads an installer and overwrites
     // the portable directory; OfficialUpdater delegates to the application's own

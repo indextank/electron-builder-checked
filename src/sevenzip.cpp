@@ -19,9 +19,10 @@
 #include "7zip/ICoder.h"
 #include "7zip/PropID.h"
 
-// Format CLSIDs (see 7-Zip Guid.txt: 7z = 0x07, Nsis = 0x09).
+// Format CLSIDs (see 7-Zip Guid.txt: Zip = 0x01, 7z = 0x07, Nsis = 0x09).
 #define DEFINE_GUID_ARC(name, id) Z7_DEFINE_GUID(name, \
     0x23170F69, 0x40C1, 0x278A, 0x10, 0x00, 0x00, 0x01, 0x10, id, 0x00, 0x00);
+DEFINE_GUID_ARC(CLSID_CFormatZip, 0x01)
 DEFINE_GUID_ARC(CLSID_CFormat7z, 0x07)
 DEFINE_GUID_ARC(CLSID_CFormatNsis, 0x09)
 
@@ -614,6 +615,22 @@ bool SevenZipEngine::Detect(const std::wstring& archivePath, DetectInfo& info) {
         }
     }
     {
+        // Windows Store MSIX packages are ZIP containers (AppxManifest.xml +
+        // app payload), so they are not opened by the 7z or NSIS handler.
+        OpenedArchive a;
+        if (OpenWith(create, CLSID_CFormatZip, archivePath, a)) {
+            std::vector<ArchiveEntry> items;
+            if (ListItems(a.archive, items)) {
+                info.opened = true;
+                info.zipArchive = true;
+                info.handlerName = L"ZIP/MSIX";
+                info.items = (uint32_t)items.size();
+                info.looksElectron = IsElectronListing(items);
+                return true;
+            }
+        }
+    }
+    {
         OpenedArchive a;
         if (OpenWith(create, CLSID_CFormatNsis, archivePath, a)) {
             std::vector<ArchiveEntry> items;
@@ -646,9 +663,10 @@ bool SevenZipEngine::ExtractAppPayload(const std::wstring& archivePath, const st
     Detect(archivePath, info);
     if (!info.opened) { error = info.error; return false; }
 
-    if (info.handler7z) {
+    if (info.handler7z || info.zipArchive) {
         OpenedArchive a;
-        if (!OpenWith(create, CLSID_CFormat7z, archivePath, a)) { error = L"重新打开归档失败"; return false; }
+        const GUID& handler = info.zipArchive ? CLSID_CFormatZip : CLSID_CFormat7z;
+        if (!OpenWith(create, handler, archivePath, a)) { error = L"重新打开归档失败"; return false; }
         if (!ExtractAllItems(a.archive, outDir, progress)) { error = L"解压过程失败"; return false; }
         return true;
     }

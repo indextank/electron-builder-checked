@@ -208,6 +208,7 @@ bool InspectInput(const std::wstring& input, SevenZipEngine* z7, PackageInfo& in
     info.items = di.items;
     info.isElectron = di.looksElectron;
     if (di.handler7z) info.kind = L"7z archive (extractable)";
+    else if (di.zipArchive) info.kind = L"ZIP/MSIX archive (extractable)";
     else if (di.nsisWrapper) info.kind = L"electron-builder NSIS installer";
     else info.kind = L"unknown archive";
     if (log) {

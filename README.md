@@ -5,7 +5,7 @@
 - 默认解包引擎：**内嵌 7z.dll（进程内解压）**
 - 界面单选项可一键切换到：**内嵌 7za.exe（释放到会话临时目录后以外部进程解压，适合大文件）**
 - 内置 **Inno Setup 引擎**，支持 Cursor 等 Inno Setup 安装包的原生检测、文件清单解析与逐文件校验解包（7-Zip 本身不支持 Inno Setup）
-- 输出：单个 exe（约 3.9 MB，内含图标、7-Zip 引擎、许可文本与全部内置软件目录），无需安装、无需额外运行库
+- 输出：单个 exe（约 4.3 MB，内含图标、7-Zip 引擎、许可文本与全部内置软件目录），无需安装、无需额外运行库
 - **便携承诺**：exe 运行期间不读写任何配置文件；关闭后除 exe 本身外不在系统留下配置/缓存/残留文件（引擎临时文件在 `%TEMP%` 的本次会话目录中，退出即清理，异常退出遗留会在下次启动时清理）。忽略状态因此仅在本次运行有效。
 
 
@@ -54,7 +54,7 @@
    - **损坏记录的恢复**：如果安装已被旧版本工具写坏了 `activation.record`（启动提示“应用无法安全启动”），而检测显示已是最新版、界面不再提供升级按钮，可以用命令行同版本重装修复：`electron-builder-checked.exe --cli software upgrade <软件 id> --config <配置文件> --no-backup`（命令行 `software upgrade` 不拦截同版本重装，完成后会重写规范记录）；也可以手工把 `<安装目录>\activation.record` 写成 6 行 `WB-ACTIVATION-1` / `1` / `healthy` / 当前版本 / `-` / `0`（LF 换行、无 BOM）后重新启动应用。
 
 4. **宿主机已安装软件检测与升级（主窗口“软件检测与升级”标签页）**
-   - 内置软件目录（Qoder CN IDE、Cursor、CodeBuddy CN、OpenCode Desktop、Hermes Desktop、Trae、EdgeEver、WorkBuddy、Zed、OpenBitFun、ZCode、Kimi Code、DeepSeek Harness、Netcatty、Another Redis Desktop Manager、Clash Party、Xiaomi MiMo、ImFile、Koodo Reader、MoonBeam）**全部编译在 exe 内**，不生成、不读取默认配置文件。
+   - 内置软件目录（Qoder CN IDE、Cursor、CodeBuddy CN、OpenCode Desktop、Hermes Desktop、Trae、EdgeEver、WorkBuddy、Zed、OpenBitFun、ZCode、Kimi Code、DeepSeek Harness、Netcatty、Another Redis Desktop Manager、Clash Party、Xiaomi MiMo、ImFile、Koodo Reader、MoonBeam、ChatGPT）**全部编译在 exe 内**，不生成、不读取默认配置文件。
    - 其中 Netcatty 与 Another Redis Desktop Manager 的安装向导支持“为所有用户安装”，因此检测路径除默认的 `%LOCALAPPDATA%\Programs\<产品名>`、`%USERPROFILE%\AppData\Local\Programs\<产品名>`、`C:\Users\<用户名>\AppData\Local\Programs\<产品名>` 与便携目录 `D:\Common\CodeTools\<产品名>` 外，还包含 `C:\Program Files\<产品名>` 与 `C:\Program Files (x86)\<产品名>`；同时存在多份安装时名称后标注“（默认安装）/（全用户安装）/（便携目录）”。
    - 默认检测 `%LOCALAPPDATA%\Programs`、`%USERPROFILE%\AppData\Local\Programs`、`C:\Users\<用户名>\AppData\Local\Programs`、`C:\Program Files (x86)`、`C:\Program Files`、`D:\Common\CodeTools`、`D:\Common\DevTools`、`D:\Common`。扫描根目录时还会发现未列入内置目录的 Electron 软件：**如果该目录里的可执行文件名与内置目录中的某个软件一致，就直接沿用该条目的 id、显示名与升级源**（名称后标注“（扫描发现）”），因此装在任意目录下的已知软件同样能显示最新版本并升级；只有完全未知的软件才显示为“未配置升级源”。“自定义检测路径”对话框里的**“包含子目录（递归扫描）”**复选框决定自定义路径是否向下递归（最多 6 层、最多扫描 40000 个目录），默认只扫描一级。
    - **不完整安装过滤**：只剩 exe + `app.asar`、缺少 Chromium 运行时（`resources.pak` / `chrome_*_percent.pak` / `locales`）的目录（典型是软件运行中“搬家”后留下的残留）会被跳过并在日志说明原因，不再作为一条“未配置升级源”的重复行出现。
@@ -71,6 +71,7 @@
    - 升级任务按软件隔离：一次只锁定当前行的按钮；其他软件行仍可正常点击“升级/忽略”，不同软件可以并行升级（每个升级线程各自加载独立的 7z 引擎实例）。同一软件重复点击仍会被拒绝，避免同一目录被并发覆盖。升级过程状态（内部枚举）：空闲/校验中/下载中/解包中/等待关闭/备份中/应用中/成功/失败；按钮展示：升级（浅绿色背景）、进度百分比+进度条、安装中、等待关闭、重试、升级完成，重启后回到初始“升级”。升级成功后自动重新读取并刷新该行的“当前版本”。
    - 升级源覆盖：Qoder CN IDE 使用官方更新接口（`lingma-api.tongyi.aliyun.com` 的 `qodercn/update`，取 `productVersion` 与安装包地址）、Trae 使用官方更新接口（`icube-normal.trae.ai` 的 `check_update`，取 `appVersion` 与分区安装包 URL）、DeepSeek Harness 使用官方更新源 `nightly.yml`（`version` 字段，下载仍为 `dsh-latest`）、Hermes Desktop 用 GitHub `NousResearch/hermes-agent` 的 `releases/latest` 取版本，升级交给软件自带的 `bin\hermes.exe update`（`mechanism=official-updater`，见下）、EdgeEver 使用 GitHub `tianma-if/edgeever` 的 `releases/latest`、WorkBuddy 使用 `workbuddy.cn/v2/update?platform=workbuddy-win32-x64-user` 的 JSON 接口（`version`/`url`）、Netcatty 使用 GitHub `binaricat/Netcatty` 的 `releases/latest`（下载为官方 NSIS 安装包 `Netcatty-<版本>-win-x64.exe`）、Another Redis Desktop Manager 使用 GitHub `qishibo/AnotherRedisDesktopManager` 的 `releases/latest`（下载为官方 NSIS x64 安装包 `Another-Redis-Desktop-Manager-win-<版本>-x64.exe`；安装包文件名用 `-` 连接，安装目录与 EXE 仍是带空格的产品名 `Another Redis Desktop Manager`）、Clash Party 使用 GitHub `mihomo-party-org/clash-party` 的 `releases/latest`（下载为官方 NSIS 安装包 `clash-party-windows-<版本>-x64-setup.exe`）、Xiaomi MiMo 使用官方 `manifest.json`（嵌套字段 `platforms.win-x64.version` 取版本、`platforms.win-x64.url` 取当前安装包地址，清单缺失时回退到 `XiaomiMiMo-latest-x64-setup.exe`）、ImFile 使用 GitHub `imfile-io/imfile-desktop` 的 `releases/latest`（下载为官方 NSIS 安装包 `imFile-Setup-<版本>-x64.exe`）、Koodo Reader 使用 GitHub `koodo-reader/koodo-reader` 的 `releases/latest`（下载为官方 NSIS 安装包 `Koodo-Reader-<版本>-x64.exe`）、Zed 使用 GitHub `zed-industries/zed` 的 `releases/latest`（tag 前缀 `v`、资源模板 `Zed-x86_64.exe`，下载为官方 Inno Setup 安装包）、OpenBitFun 使用 GitHub `openBitFun/OpenBitFun` 的 `releases/latest`（tag 前缀 `v`，支持 `2.0.0-preview` 这类预发布 tag；资源模板 `OpenBitFun-Desktop-{version}-windows-x64.exe`，下载为官方 Inno Setup 安装包）、MoonBeam 使用 GitHub `yelle233/MoonBeam` 的 `releases/latest`（下载为官方 NSIS 安装包 `MoonBeam-<版本>-windows-x64.exe`）。
    - “当前版本”“最新版本”列默认都只显示前三位（如 `4.0.0.10870` 显示为 `4.0.0`、`5.11.3.43806934` 显示为 `5.11.3`）；带预发布/构建后缀的版本（如 `0.2.2-rc.5`）保持完整。升级判断使用同一“展示版本”比较：当两列显示相同（如 WorkBuddy 的 `5.11.3.0` 与 `5.11.3.43806934` 都显示 `5.11.3`）时按钮显示“已是最新”且不可点击，避免显示相同却仍可升级的错位。
+   - **ChatGPT（OpenAI.Codex Windows 桌面版）**：检测常规安装位置与便携布局 `D:\Common\CodeTools\ChatGPT-Portable\app\ChatGPT.exe`（安装目录/便携目录都落在 `app\`）；当前版本读取 `resources\owl-app.ini` 的 `[Owl] AppVersion`。最新版本来自官方商店更新清单 `windows-store-update.json` 的 `releaseVersion`，再用 `buildVersion` 与 `windows-release.json` 的 `packageVersion` 交叉核对，并取 `packages[]` 中 `architecture=x64` 的官方 MSIX 地址。升级时用内置 7z.dll 的 ZIP 处理器解包官方 MSIX，仅覆盖便携目录 `app\` 中的应用本体（`ChatGPT.exe`、`chrome.dll`、`resources\app.asar` 等），保留便携层自身的 `version.dll`、`portable.ini`、`portable-launch.exe` 与用户数据，外层启动器/目录结构不受影响。本机实测 2026-12-26：`owl-app.ini` 报告 `26.1218.51550`，官方清单返回 `releaseVersion=26.1218.51550`、`buildVersion=packageVersion=26.1218.6710.0`，工具因此判定“已是最新”，不会因为 MSIX 包构建号更高而误报升级。
    - **零残留**：运行期间只在 `%TEMP%\electron-builder-checked-*` 使用本次会话的临时目录（引擎、下载、解包），正常退出时全部删除；不再向 `%LOCALAPPDATA%` 写配置、忽略状态、`7z.dll` 缓存或许可文本。程序不提供许可弹框，许可文本随 exe 内嵌资源与仓库 `res\License-*.txt` 分发。
 
 ## 图形界面使用
@@ -134,7 +135,7 @@ $exe = "D:\electron-builder-checked\bin\electron-builder-checked.exe"
 & $exe --cli software upgrade trae --concurrency-check --second cursor
 ```
 
-`software list` 输出 `CONFIG_PATH`（空 = 内置配置）、`CONFIG_STATUS`、`ROWn_SOURCE`（`static|json-api|url-redirect|github-latest|web-download`）、`ROWn_STATUS`（与界面“升级状态”列同源：`upgrade|up-to-date|unavailable|detect-failed|ignored`）等字段；`ROWn_BUTTON` 取值为 `upgrade|progress|installing|retry|completed|up-to-date|unavailable|detect-failed|restore`。代理相关输出为 `PROXY_MODE`（`system|http|socks5`）、`PROXY_SERVER`（`host:port`，系统代理为空，不包含用户名/密码）与 `PROXY_SOURCE`（`system|config|cli`）；`--proxy` 的 URL 可用 `user:pass@` 指定凭据（特殊字符按 URL 规则百分号编码）。`software upgrade` 额外输出 `ERROR_CODE`（`download-url-missing`、`portable-dir-missing`、`download-failed`、`extract-failed`、`apply-failed`、`busy` 等）与 `STAGES=verifying,downloading,extracting,backing-up,applying,succeeded`。
+`software list` 输出 `CONFIG_PATH`（空 = 内置配置）、`CONFIG_STATUS`、`ROWn_SOURCE`（`static|json-api|url-redirect|github-latest|web-download|windows-store-msix`）、`ROWn_STATUS`（与界面“升级状态”列同源：`upgrade|up-to-date|unavailable|detect-failed|ignored`）等字段；`ROWn_BUTTON` 取值为 `upgrade|progress|installing|retry|completed|up-to-date|unavailable|detect-failed|restore`。代理相关输出为 `PROXY_MODE`（`system|http|socks5`）、`PROXY_SERVER`（`host:port`，系统代理为空，不包含用户名/密码）与 `PROXY_SOURCE`（`system|config|cli`）；`--proxy` 的 URL 可用 `user:pass@` 指定凭据（特殊字符按 URL 规则百分号编码）。`software upgrade` 额外输出 `ERROR_CODE`（`download-url-missing`、`portable-dir-missing`、`download-failed`、`extract-failed`、`apply-failed`、`busy` 等）与 `STAGES=verifying,downloading,extracting,backing-up,applying,succeeded`。
 
 ## 内置软件目录与可选只读配置
 
@@ -156,7 +157,7 @@ path1=%LOCALAPPDATA%\Programs\cursor\Cursor.exe
 path2=D:\Common\CodeTools\Cursor\Cursor.exe
 portableDir=       ; 留空=检测到的安装目录
 requireElectron=1
-versionSource=url-redirect   ; static | json-api | url-redirect | github-latest | web-download
+versionSource=url-redirect   ; static | json-api | url-redirect | github-latest | web-download | windows-store-msix
 versionUrl=https://api2.cursor.sh/updates/download/golden/win32-x64-user/cursor/latest
 downloadUrl=https://api2.cursor.sh/updates/download/golden/win32-x64-user/cursor/latest
 
@@ -173,6 +174,7 @@ port=7890
 - `versionSource=json-api` 时可用 `jsonVersionField`/`jsonUrlField` 指定 JSON/YAML 字段（如 CodeBuddy/WorkBuddy 的 `version`/`url`，DeepSeek Harness 的 `version`）；字段名带 `.` 时按 JSON 对象层级查找（如 Xiaomi MiMo 的 `platforms.win-x64.version`/`platforms.win-x64.url`）。
 - `versionSource=github-latest` 时填 `versionUrl=.../releases/latest`、`tagPrefix`（如 `v`、`kimi-code-desktop@`）和 `assetTemplate`（可用 `{version}` 占位）；tag 版本允许 semver 预发布后缀（如 `v2.0.0-preview` → `2.0.0-preview`）；只取版本、下载地址固定时可填 `downloadUrl` 而不填 `assetTemplate`（Hermes 即如此）。
 - `versionSource=web-download` 时 `versionUrl` 指向一个内嵌下载链接的页面（如官网下载页），`assetTemplate` 是带 `{version}` 占位符的完整下载地址模板；程序从页面中提取所有匹配模板的链接，按版本号取最高的作为最新版本和下载地址（ZCode 即如此：其 GitHub releases 更新滞后于官方 CDN）。
+- `versionSource=windows-store-msix` 用于 Windows Store MSIX 分发的应用：`versionUrl` 指向商店更新清单（取 `releaseVersion` 作为对用户展示的最新版本、`buildVersion` 作为对应包构建号），`releaseFeedUrl` 指向 MSIX 发布清单（取 `packageVersion` 与 `packages[]` 的 `architecture`/`downloadUrl`）。两份清单的 `buildVersion` 与 `packageVersion` 必须一致；缺少所选架构（`architecture`，默认 `x64`）的下载地址或版本不一致时，最新版本保持“未知”、下载地址为空，并把原因写入 `ROWn_LATEST_SOURCE`。最新版本按 `releaseVersion` 比较（不能用更高的 MSIX `packageVersion` 代替，否则会出现“已是最新却提示升级”或装完仍提示升级）；升级时只把 MSIX 包内 `app\` 载荷目录复制到应用的 `app\` 目录，不复制顶层 `AppxManifest.xml`、`AppxSignature.p7x`、`AppxBlockMap.xml`、`[Content_Types].xml` 等包元数据，也不把 `app\` 再嵌套一层。
 - `versionSource=static` 表示下载地址手工维护、最新版本显示“未知”，但仍可点击升级。
 - `[proxy]` 段可选；`mode=system`（或 `auto`/`default`）跟随系统代理，`mode=http` / `socks5` 时读取 `host` 与 `port` 作为显式代理，可选 `username` / `password`（两者须同时提供或同时留空；HTTP 使用 Basic 认证，SOCKS5 使用 RFC 1929 用户名/密码认证；日志与 `PROXY_SERVER` 不输出凭据；配置无效时记录警告并回退系统代理，不会中断检测）。由于 `--config` 严格只读，程序不会写回此段。
 - `enabled=0` 可从检测列表移除某个内置软件条目。
@@ -207,10 +209,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 ## 当前构建
 
-- `bin\electron-builder-checked.exe`：单文件绿色便携 exe（约 3.9 MB），版本由 `package.json` 决定并由 `build.ps1` 写入版本资源、校验一致；本地与 GitHub Actions 产物相同，不生成安装程序。
+- `bin\electron-builder-checked.exe`：单文件绿色便携 exe（约 4.3 MB），版本由 `package.json` 决定并由 `build.ps1` 写入版本资源、校验一致；本地与 GitHub Actions 产物相同，不生成安装程序。
 - 构建：MSVC x64，`/Brepro` 可复现构建；`build.ps1` 同时生成 `build\ebc_version.h` / `build\version.rc`。
 - 自动化测试：`tests\run-tests.ps1`（两个测试安装包均存在时为 21 项基础检查，含图标、NSIS 与 Inno/Cursor 检测；本机未放置测试安装包时为 14 项）；加 `-Full` 会额外用两种引擎完整解包 NSIS 安装包，并完整解包、校验 Inno 安装包（共 31 项）。另可用 `-ModernInnoInstaller <6.7.0 安装包>`（如 CodeBuddy CN 5.1.0）追加 6 项 Inno 6.7 检测（单个该安装包时为 20 项），`-Full` 时再做一次完整解包与逐文件校验；5.1.0 还验证条件重复变体解包后的文件数、字面脚本名与保留的 Identity 命名变体（追加 4 项）。可用 `-ZedInstaller <6.4.3 安装包>`（如 Zed 1.33.0）追加 2 项 Inno 6.4.3 检测（无 `version.dll` 的安装包可被识别、应用名与版本正确），`-Full` 时再做完整解包、逐文件校验并检查 9 个载荷条目全部提取且无字面 `{code$` 文件名（追加 5 项）。可用 `-OpenBitFunInstaller <6.7.0 非 Electron 安装包>`（如 OpenBitFun 2.0.0-preview）追加 7 项 Inno 6.7 检测（处理器、可解包、非 Electron、数据版本、应用名与版本等），`-Full` 时再做完整解包、逐文件校验并验证 171 个载荷条目全部提取、无字面 `{code$` 文件名（追加 8 项）。五个测试安装包（DeepSeek Harness、Cursor、CodeBuddy CN 5.1.0、Zed 1.33.0、OpenBitFun 2.0.0-preview）均存在并加 `-Full` 时本机共 68 项通过。
-- 软件检测/升级测试：`tests\run-software-tests.ps1`（本机实测 411 项离线 / 462 项 `-Online`，覆盖内置目录与显示名、便携目录 Zed 与 OpenBitFun 的默认检测（仅本机存在该安装时各执行 3 项断言）、Clash Party / Xiaomi MiMo / ImFile / Koodo Reader 的升级源、扫描发现时按可执行文件名关联内置条目、自定义路径的递归扫描开关（含 GUI 复选框勾选与状态保持）、版本/tag 一致性、标题栏版本号、左下角作者与右上角 GitHub 图标、缺失/非法/旧版配置回退与迁移、单软件失败隔离、自带更新器（成功且不改动安装目录、非 0 退出码、缺文件、无权限、无输出诊断、系统盘拒绝、`updaterHomeEnv` 固定）、状态流转、更新源临时故障自动重试、备份保留（最多 3 份）与“自动备份老版本”复选框默认态、下载失败不进入解包、安装时软件仍在运行时等待其关闭后自动继续安装、等待超时保留安装包、失败重试复用安装包（REUSED_DOWNLOAD）、升级成功自动删除安装包、升级成功刷新版本、临时文件清理、备份可恢复、并发隔离（同软件拦截、不同软件可并行）、版本化布局 `activation.record` 字节级校验与损坏记录修复、激活记录写入失败使升级失败、代理配置/凭据解析与优先级、本地 HTTP/SOCKS5 模拟代理（含 HTTP Basic 与 SOCKS5 RFC 1929 认证）、系统代理实时解析与升级下载临时故障重试、OpenCode Rune 自解压安装包升级与新旧布局检测去重、OpenBitFun 的 `openbitfun-package.json` 版本读取、GitHub 预发布 tag（2.0.0-preview）与在线来源、便携零残留、双标签页与布局、版本展示规则等；加 `-Online` 共 462 项，额外验证各软件在线版本来源、全部 GitHub 源在同一轮检测中都给出最新版本、各 GitHub 源（含 Zed、OpenBitFun 等）的下载地址模板与实际安装包是否真的可下载、Xiaomi MiMo 从官方 manifest 取版本与安装包地址、ZCode 从官网取最新版，以及请求是否遵循 Windows 系统代理）。
+- 软件检测/升级测试：`tests\run-software-tests.ps1`（本机实测 444 项离线 / 500 项 `-Online`，覆盖内置目录与显示名、便携目录 Zed 与 OpenBitFun 的默认检测（仅本机存在该安装时各执行 3 项断言）、Clash Party / Xiaomi MiMo / ImFile / Koodo Reader 的升级源、扫描发现时按可执行文件名关联内置条目、自定义路径的递归扫描开关（含 GUI 复选框勾选与状态保持）、版本/tag 一致性、标题栏版本号、左下角作者与右上角 GitHub 图标、缺失/非法/旧版配置回退与迁移、单软件失败隔离、自带更新器（成功且不改动安装目录、非 0 退出码、缺文件、无权限、无输出诊断、系统盘拒绝、`updaterHomeEnv` 固定）、状态流转、更新源临时故障自动重试、备份保留（最多 3 份）与“自动备份老版本”复选框默认态、下载失败不进入解包、安装时软件仍在运行时等待其关闭后自动继续安装、等待超时保留安装包、失败重试复用安装包（REUSED_DOWNLOAD）、升级成功自动删除安装包、升级成功刷新版本、临时文件清理、备份可恢复、并发隔离（同软件拦截、不同软件可并行）、版本化布局 `activation.record` 字节级校验与损坏记录修复、激活记录写入失败使升级失败、代理配置/凭据解析与优先级、本地 HTTP/SOCKS5 模拟代理（含 HTTP Basic 与 SOCKS5 RFC 1929 认证）、系统代理实时解析与升级下载临时故障重试、OpenCode Rune 自解压安装包升级与新旧布局检测去重、OpenBitFun 的 `openbitfun-package.json` 版本读取、GitHub 预发布 tag（2.0.0-preview）与在线来源、便携零残留、双标签页与布局、版本展示规则等；加 `-Online` 共 500 项，额外验证各软件在线版本来源、全部 GitHub 源在同一轮检测中都给出最新版本、各 GitHub 源（含 Zed、OpenBitFun 等）的下载地址模板与实际安装包是否真的可下载、Xiaomi MiMo 从官方 manifest 取版本与安装包地址、ZCode 从官网取最新版、ChatGPT 官方 MSIX 双清单与真实安装包可达性，以及请求是否遵循 Windows 系统代理；ChatGPT 块还覆盖 `owl-app.ini` 版本读取、架构筛选、版本不一致保护及合成 MSIX 便携升级）。
 - 界面截图：`tests\screenshots\`（安装包标签页、软件列表、自定义检测路径对话框、加载中/空结果/部分失败、大窗口、旧配置迁移、标题栏版本号与左下角作者等）。
 - 可用 `-Installer <路径>`、`-InnoInstaller <路径>`、`-ModernInnoInstaller <路径>`、`-ZedInstaller <路径>`、`-OpenBitFunInstaller <路径>` 指定测试安装包；文件不存在时对应测试会跳过。
 - 便携性另已单独验证：把 `LOCALAPPDATA`/`TEMP` 指向全新空目录后启动 GUI（打开软件标签页）、关闭，目标目录无任何文件；CLI 运行后 `%TEMP%` 无 `electron-builder-checked-*` 残留；exe 目录不产生任何新文件。
@@ -265,6 +267,30 @@ D:\portable-data\OpenBitFun\
 
 **需关闭 OpenBitFun 的内置自更新**：它的 Windows 更新会下载官方 zip，并用 `tools\auto_update_helper.exe` 在重启时整目录替换安装位置，可能删掉 `portable-launch.exe`、`portable.ini` 并把数据写回默认位置。本机把 `D:\portable-data\OpenBitFun\AppData\Roaming\OpenBitFun\config\app.json` 的 `app.auto_update` 设为 `false`，日常升级统一使用本工具。`portable.ini` 的 `[updates]` 规则只适用于 Electron / Inno updater，不适用于这个自带更新器。
 
+### ChatGPT 桌面版（Windows Store MSIX）的便携升级
+
+本机布局为 `D:\Common\CodeTools\ChatGPT-Portable\app\` 直接存放官方解包载荷（`ChatGPT.exe`、`chrome.dll`、`resources\app.asar`、`resources\owl-app.ini` 等），外层 `D:\Common\CodeTools\ChatGPT-Portable\` 放便携启动器/`version.dll`/`portable.ini` 等便携层文件；**不要**把新版 MSIX 解包出的整个目录覆盖到外层，否则只会得到一个 `app\app\` 的嵌套目录。本工具升级时会自动识别 MSIX 载荷根 `app\` 并只覆盖到应用的 `app\` 目录。
+
+- **版本语义**：`owl-app.ini` 的 `[Owl] AppVersion` 与官方 `windows-store-update.json` 的 `releaseVersion` 是应用展示版本；`buildVersion` / `packageVersion` 是 MSIX 包构建号（如 `26.1218.6710.0` 高于 `26.1218.51550` 但并不是新版本）。只有 `releaseVersion` 大于当前 `AppVersion` 才会提示升级；包构建号更新但 `releaseVersion` 未变时应显示“已是最新”。若官方清单缺失、超时、`buildVersion` 与 `packageVersion` 不一致或没有当前架构的包，最新版本显示“未知”并在详细信息/日志中给出原因，不会用错误的包执行升级。
+- **升级过程**：`bin\electron-builder-checked.exe --cli software upgrade chatgpt --config <只读 INI>`（也可在 GUI 中点击升级）→ 下载 `windows-release.json` 中 `architecture=x64` 的 `ChatGPT-*.msix` 到 `%TEMP%\electron-builder-checked-update-*` → 用内置 7z.dll ZIP 处理器解包（MSIX 是 ZIP 容器，无需 `MakeAppx` / 外部工具）→ 定位解包结果中的 `app\ChatGPT.exe` 作为载荷根 → 仅把 `app\` 内文件覆盖到便携目录的 `app\` → 重新读取 `owl-app.ini` 刷新版本 → 清理临时目录。升级失败时安装包保留以便重试；成功后自动删除。
+- **自定义只读配置示例**（仅用于覆盖路径或演练；内置目录已包含 ChatGPT，不需要此文件）：
+
+  ```ini
+  [detect]
+  catalog=0
+  discover=0
+
+  [software.chatgpt]
+  name=ChatGPT
+  path1=D:\Common\CodeTools\ChatGPT-Portable\app\ChatGPT.exe
+  versionSource=windows-store-msix
+  versionUrl=https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json
+  releaseFeedUrl=https://persistent.oaistatic.com/codex-app-prod/windows-release.json
+  architecture=x64
+  ```
+
+- **便携层自身**（`D:\Common\CodeTools\ChatGPT-Portable\` 下的启动器、`version.dll`、`portable.ini`、用户数据）不由本工具生成或修改；若新版 MSIX 载荷中出现同名 `version.dll`/`portable.ini`，升级会保留现有便携层文件不被覆盖。本机当前安装已是官方最新版（`releaseVersion` 等于当前 `AppVersion`），无需为了验证而真实升级；测试使用合成 MSIX 与真实官方 MSIX 的安全副本。
+
 ## 已知限制
 
 - 自动识别范围以 electron-builder NSIS、Inno Setup、普通 7z / zip（CLI 模式）为主；Squirrel.Windows、Forge 等其它打包器暂不保证。
@@ -295,7 +321,7 @@ D:\portable-data\OpenBitFun\
 
 ## 版本管理、便携界面与自动发布
 
-本仓库的最终交付物**始终是单文件绿色便携 exe**（`bin\electron-builder-checked.exe`，约 3.9 MB），本地 `build.ps1` 与 GitHub Actions 构建出的产物一致，不存在安装版分发包。此前误加的 Electron/NSIS 安装版外壳已移除。
+本仓库的最终交付物**始终是单文件绿色便携 exe**（`bin\electron-builder-checked.exe`，约 4.3 MB），本地 `build.ps1` 与 GitHub Actions 构建出的产物一致，不存在安装版分发包。此前误加的 Electron/NSIS 安装版外壳已移除。
 
 ### 版本号单一来源
 

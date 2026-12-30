@@ -145,6 +145,7 @@ const wchar_t* VersionSourceToken(VersionSourceKind s) {
     case VersionSourceKind::UrlRedirect: return L"url-redirect";
     case VersionSourceKind::GitHubLatest: return L"github-latest";
     case VersionSourceKind::WebDownloadLinks: return L"web-download";
+    case VersionSourceKind::WindowsStoreMsix: return L"windows-store-msix";
     }
     return L"static";
 }
@@ -158,6 +159,8 @@ bool ParseVersionSourceKind(const std::wstring& token, VersionSourceKind& out) {
     if (t == L"github" || t == L"github-latest") { out = VersionSourceKind::GitHubLatest; return true; }
     if (t == L"web" || t == L"web-download" || t == L"html" || t == L"html-download")
     { out = VersionSourceKind::WebDownloadLinks; return true; }
+    if (t == L"windows-store-msix" || t == L"store-msix" || t == L"msix")
+    { out = VersionSourceKind::WindowsStoreMsix; return true; }
     return false;
 }
 
@@ -584,6 +587,24 @@ DetectionConfig BuildDefaultConfig() {
         cfg.software.push_back(e);
     }
 
+    {
+        // ChatGPT desktop (OpenAI.Codex): the Store update manifest carries the
+        // release version shown by the app, while the official MSIX release feed
+        // carries the package build version and per-architecture download URL.
+        // The portable layout keeps the official payload in <root>\app\ChatGPT.exe.
+        SoftwareConfigEntry e = MakeEntry(
+            L"chatgpt", L"ChatGPT",
+            both(L"ChatGPT\\ChatGPT.exe", L"ChatGPT-Portable\\app\\ChatGPT.exe"),
+            VersionSourceKind::WindowsStoreMsix,
+            L"https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json", L"");
+        e.releaseFeedUrl = L"https://persistent.oaistatic.com/codex-app-prod/windows-release.json";
+        e.architecture = L"x64";
+        e.note = L"ChatGPT 最新版本取自官方 windows-store-update.json 的 releaseVersion"
+                 L"（与 windows-release.json 的 packageVersion/buildVersion 核对一致），"
+                 L"下载该清单 packages[] 中对应架构的官方 MSIX；便携目录升级时仅替换 app\\ 程序本体。";
+        cfg.software.push_back(e);
+    }
+
     return cfg;
 }
 
@@ -946,6 +967,9 @@ bool LoadDetectionConfig(const std::wstring& path, DetectionConfig& config, cons
         if (const std::wstring* v = section.Get(L"downloadUrl")) entry.downloadUrl = ExpandEnv(*v);
         if (const std::wstring* v = section.Get(L"tagPrefix")) entry.tagPrefix = *v;
         if (const std::wstring* v = section.Get(L"assetTemplate")) entry.assetTemplate = *v;
+        if (const std::wstring* v = section.Get(L"releaseFeedUrl")) entry.releaseFeedUrl = ExpandEnv(*v);
+        if (const std::wstring* v = section.Get(L"architecture")) entry.architecture = Trim(*v);
+        if (Trim(entry.architecture).empty()) entry.architecture = L"x64";
         if (const std::wstring* v = section.Get(L"note")) entry.note = *v;
         if (const std::wstring* v = section.Get(L"mechanism")) {
             std::wstring value = *v;
@@ -1036,6 +1060,8 @@ bool LoadDetectionConfig(const std::wstring& path, DetectionConfig& config, cons
                 entry.downloadUrl = base->downloadUrl;
                 entry.tagPrefix = base->tagPrefix;
                 entry.assetTemplate = base->assetTemplate;
+                entry.releaseFeedUrl = base->releaseFeedUrl;
+                entry.architecture = base->architecture;
                 entry.note = base->note;
             }
             if (!warnings.empty()) warnings += L"；";
@@ -1430,6 +1456,25 @@ static std::wstring OpenBitFunVersion(const std::wstring& dir) {
     return std::wstring();
 }
 
+// ChatGPT desktop ships the release version in resources\owl-app.ini ([Owl] AppVersion).
+// The Electron resources\app\package.json version matches it, but the executable's
+// version resource is the bundled Chromium build (159.0.8154.113), so the INI must
+// be preferred over the generic resource fallback.
+static std::wstring OwlAppVersion(const std::wstring& dir) {
+    std::wstring text;
+    std::wstring path = JoinPath(dir, L"resources\\owl-app.ini");
+    if (!FileExists(path) || !ReadTextFileUtf8(path, text)) return std::wstring();
+    IniDocument doc;
+    ParseIni(text, doc);
+    const IniSection* section = doc.Find(L"Owl");
+    if (!section) return std::wstring();
+    const std::wstring* raw = section->Get(L"AppVersion");
+    if (!raw) return std::wstring();
+    std::wstring version = CleanVersionText(Trim(*raw));
+    if (IsVersionText(version) && !IsPlaceholderVersion(version)) return version;
+    return std::wstring();
+}
+
 std::wstring DetectCurrentVersion(const std::wstring& installDir, const std::wstring& exePath) {
     std::wstring dir = installDir.empty() ? ParentDir(exePath) : installDir;
 
@@ -1443,6 +1488,11 @@ std::wstring DetectCurrentVersion(const std::wstring& installDir, const std::wst
     //     the executable has no version resource.
     std::wstring openBitFunVersion = OpenBitFunVersion(dir);
     if (!openBitFunVersion.empty()) return openBitFunVersion;
+
+    // 0c) ChatGPT desktop: resources\owl-app.ini [Owl] AppVersion is the release
+    //     version (e.g. 26.1218.51550), not the Chromium exe version resource.
+    std::wstring owlVersion = OwlAppVersion(dir);
+    if (!owlVersion.empty()) return owlVersion;
 
     // 1) product.json of VS Code based forks: "appVersion" / "productVersion" is the
     //    product version, while package.json/product.json "version" is the bundled

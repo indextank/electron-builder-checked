@@ -414,6 +414,224 @@ try {
     }
 
     # ------------------------------------------------------------------
+    Write-Host "`n== catalogue: ChatGPT desktop (owl-app.ini + Windows Store MSIX feeds) =="
+    # ------------------------------------------------------------------
+    # Override only path1: the real built-in ChatGPT entry stays in charge of the
+    # display name, paths, version source, feed URLs and architecture.
+    $chatgptDir = Join-Path $work 'catalogue\ChatGPT-Portable\app'
+    New-FixtureApp $chatgptDir 'ChatGPT.exe' '1.0.0'
+    New-Item -ItemType Directory -Force -Path (Join-Path $chatgptDir 'resources') | Out-Null
+    Write-TextFile (Join-Path $chatgptDir 'resources\owl-app.ini') `
+        ("[Owl]`r`nUserDataDirectoryName=Codex`r`nAppVersion=26.1218.51550`r`n")
+    $chatgptCfg = Join-Path $work 'chatgpt-catalogue.ini'
+    Write-TextFile $chatgptCfg (@(
+        '[software.chatgpt]'
+        ('path1=' + (Join-Path $chatgptDir 'ChatGPT.exe'))
+    ) -join "`r`n")
+
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $chatgptCfg, '--offline')
+    Check ($r.exit -eq 0) 'ChatGPT catalogue override list: exit code 0'
+    $row = Get-Row $r.map 'chatgpt'
+    Check ($null -ne $row) 'ChatGPT catalogue entry is detected in the portable app layout'
+    if ($row) {
+        Check ($row['NAME'] -eq 'ChatGPT') ('ChatGPT display name: ' + $row['NAME'])
+        Check ($row['SOURCE'] -eq 'windows-store-msix') ('ChatGPT version source: ' + $row['SOURCE'])
+        Check ($row['CURRENT'] -eq '26.1218.51550') ('ChatGPT current version comes from owl-app.ini: ' + $row['CURRENT'])
+        Check ($row['CURRENT_STATE'] -eq 'known') 'ChatGPT current version state is known'
+        Check ($row['BUTTON'] -ne 'unavailable') 'ChatGPT has a configured upgrade source'
+    }
+
+    $chatgptFeeds = Join-Path $work 'chatgpt-feeds'
+    New-Item -ItemType Directory -Force -Path $chatgptFeeds | Out-Null
+    $storeFeed = Join-Path $chatgptFeeds 'windows-store-update.json'
+    $releaseFeed = Join-Path $chatgptFeeds 'windows-release.json'
+    Write-TextFile $storeFeed ('{"schemaVersion":1,"buildVersion":"26.1218.6710.0",' +
+        '"storeProductId":"9PLM9XGG6VKS","packageIdentity":"OpenAI.Codex","releaseVersion":"26.1218.51550"}')
+    $x64MsixUrl = 'https://cdn.example.invalid/ChatGPT-x64-26.1218.6710.0.msix'
+    $arm64MsixUrl = 'https://cdn.example.invalid/ChatGPT-arm64-26.1218.6710.0.msix'
+    Write-TextFile $releaseFeed ('{"schemaVersion":1,"releaseDate":"2026-12-23T23:19:03Z",' +
+        '"packageVersion":"26.1218.6710.0","packages":[' +
+        '{"architecture":"arm64","downloadUrl":"' + $arm64MsixUrl + '"},' +
+        '{"architecture":"x64","downloadUrl":"' + $x64MsixUrl + '"}]}')
+    $storeFeedUrl = 'file:///' + ($storeFeed -replace '\\', '/')
+    $releaseFeedUrl = 'file:///' + ($releaseFeed -replace '\\', '/')
+    $chatgptFeedCfg = Join-Path $work 'chatgpt-feeds.ini'
+    Write-TextFile $chatgptFeedCfg (@(
+        '[detect]'
+        'catalog=0'
+        'discover=0'
+        'roots='
+        ''
+        '[software.chatgpt]'
+        'name=ChatGPT'
+        ('path1=' + (Join-Path $chatgptDir 'ChatGPT.exe'))
+        'versionSource=windows-store-msix'
+        ('versionUrl=' + $storeFeedUrl)
+        ('releaseFeedUrl=' + $releaseFeedUrl)
+        'architecture=x64'
+    ) -join "`r`n")
+
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $chatgptFeedCfg)
+    $row = Get-Row $r.map 'chatgpt'
+    Check ($null -ne $row -and $row['LATEST_STATE'] -eq 'known') 'ChatGPT reads both official-style MSIX manifests'
+    if ($row) {
+        Check ($row['LATEST'] -eq '26.1218.51550') ('ChatGPT latest is the release version, not the MSIX package build: ' + $row['LATEST'])
+        Check ($row['DOWNLOAD_URL'] -eq $x64MsixUrl) ('ChatGPT selects the x64 package by architecture: ' + $row['DOWNLOAD_URL'])
+        Check ($row['BUTTON'] -eq 'up-to-date' -and $row['STATUS'] -eq 'up-to-date') `
+            ('ChatGPT same release version is up-to-date despite a newer package build: ' + $row['BUTTON'])
+    }
+
+    # A missing x64 package and a store/release manifest version mismatch must be
+    # reported instead of producing a misleading "upgrade" action.
+    $armOnlyFeed = Join-Path $chatgptFeeds 'windows-release-arm64-only.json'
+    Write-TextFile $armOnlyFeed ('{"schemaVersion":1,"packageVersion":"26.1218.6710.0","packages":[' +
+        '{"architecture":"arm64","downloadUrl":"' + $arm64MsixUrl + '"}]}')
+    $mismatchFeed = Join-Path $chatgptFeeds 'windows-release-mismatch.json'
+    Write-TextFile $mismatchFeed ('{"schemaVersion":1,"packageVersion":"26.1218.6711.0","packages":[' +
+        '{"architecture":"x64","downloadUrl":"' + $x64MsixUrl + '"}]}')
+    $badChatgptCfg = Join-Path $work 'chatgpt-bad-feeds.ini'
+    Write-TextFile $badChatgptCfg (@(
+        '[detect]'
+        'catalog=0'
+        'discover=0'
+        'roots='
+        ''
+        '[software.chatgpt]'
+        'name=ChatGPT'
+        ('path1=' + (Join-Path $chatgptDir 'ChatGPT.exe'))
+        'versionSource=windows-store-msix'
+        ('versionUrl=' + $storeFeedUrl)
+        ('releaseFeedUrl=file:///' + ($armOnlyFeed -replace '\\', '/'))
+        'architecture=x64'
+    ) -join "`r`n")
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $badChatgptCfg)
+    $row = Get-Row $r.map 'chatgpt'
+    Check ($null -ne $row -and $row['LATEST_STATE'] -eq 'unknown' -and [string]::IsNullOrEmpty($row['DOWNLOAD_URL'])) `
+        'ChatGPT missing x64 package leaves the latest version and download URL unknown'
+    Check ($null -ne $row -and $row['LATEST_SOURCE'] -match 'x64') 'ChatGPT reports the missing x64 package'
+    Write-TextFile $badChatgptCfg (@(
+        '[detect]'
+        'catalog=0'
+        'discover=0'
+        'roots='
+        ''
+        '[software.chatgpt]'
+        'name=ChatGPT'
+        ('path1=' + (Join-Path $chatgptDir 'ChatGPT.exe'))
+        'versionSource=windows-store-msix'
+        ('versionUrl=' + $storeFeedUrl)
+        ('releaseFeedUrl=file:///' + ($mismatchFeed -replace '\\', '/'))
+        'architecture=x64'
+    ) -join "`r`n")
+    $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $badChatgptCfg)
+    $row = Get-Row $r.map 'chatgpt'
+    Check ($null -ne $row -and $row['LATEST_STATE'] -eq 'unknown' -and [string]::IsNullOrEmpty($row['DOWNLOAD_URL'])) `
+        'ChatGPT mismatched store/release versions leave the latest version and download URL unknown'
+    Check ($null -ne $row -and $row['LATEST_SOURCE'] -match 'packageVersion') 'ChatGPT reports the store/release version mismatch'
+
+    if ($Online) {
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $chatgptCfg)
+        $row = Get-Row $r.map 'chatgpt'
+        if ($row) {
+            Check ($row['LATEST_STATE'] -eq 'known') ('ChatGPT latest from official MSIX feeds: ' + $row['LATEST'])
+            Check ($row['LATEST'] -match '^\d+\.\d+\.\d+$') 'ChatGPT latest looks like a release version'
+            Check ($row['DOWNLOAD_URL'] -match '^https://persistent\.oaistatic\.com/codex-app-prod/releases/\d+\.\d+\.\d+\.\d+/ChatGPT-x64\.msix$') `
+                ('ChatGPT download URL points at the official x64 MSIX: ' + $row['DOWNLOAD_URL'])
+            Check (Test-RemoteFile $row['DOWNLOAD_URL']) 'ChatGPT MSIX release asset is reachable'
+            $chatgptExpected = 'up-to-date'
+            if ((Compare-DottedVersion $row['LATEST'] $row['CURRENT']) -gt 0) { $chatgptExpected = 'upgrade' }
+            Check ($row['BUTTON'] -eq $chatgptExpected) `
+                ('ChatGPT action matches its displayed versions (' + $row['CURRENT'] + ' vs ' + $row['LATEST'] + '): ' + $row['BUTTON'])
+        }
+    }
+
+    # Synthetic MSIX with top-level Store metadata (which must NOT be copied into
+    # the portable app directory) plus the real payload folder layout.
+    $msixSevenZip = Find-7z
+    Check ($null -ne $msixSevenZip) '7-Zip helper is available to build the synthetic MSIX'
+    if ($msixSevenZip) {
+        $msixStage = Join-Path $work 'chatgpt-msix-stage'
+        $msixPayload = Join-Path $msixStage 'app'
+        New-Item -ItemType Directory -Force -Path (Join-Path $msixPayload 'resources'), (Join-Path $msixPayload 'data') | Out-Null
+        Write-TextFile (Join-Path $msixStage 'AppxManifest.xml') '<Identity Name="OpenAI.Codex" Version="26.1218.7000.0" ProcessorArchitecture="x64" />'
+        Write-TextFile (Join-Path $msixStage 'AppxBlockMap.xml') '<BlockMap />'
+        Write-TextFile (Join-Path $msixStage 'AppxSignature.p7x') 'SIGNATURE'
+        Write-TextFile (Join-Path $msixStage '[Content_Types].xml') '<Types />'
+        Write-TextFile (Join-Path $msixStage 'resources.pri') 'TOP-LEVEL-RESOURCE'
+        Write-TextFile (Join-Path $msixPayload 'ChatGPT.exe') 'MSIX-NEW-EXE'
+        Write-TextFile (Join-Path $msixPayload 'chrome.dll') 'MSIX-NEW-CHROME'
+        Write-TextFile (Join-Path $msixPayload 'version.dll') 'PAYLOAD-SHIM'
+        Write-TextFile (Join-Path $msixPayload 'portable.ini') 'PAYLOAD-INI'
+        Write-TextFile (Join-Path $msixPayload 'resources\owl-app.ini') `
+            ("[Owl]`r`nUserDataDirectoryName=Codex`r`nAppVersion=26.1218.60000`r`n")
+        Write-TextFile (Join-Path $msixPayload 'data\leak.txt') 'LEAK'
+        $msixDir = Join-Path $work 'chatgpt-msix'
+        New-Item -ItemType Directory -Force -Path $msixDir | Out-Null
+        $msixFile = Join-Path $msixDir 'ChatGPT-x64.msix'
+        & $msixSevenZip a -tzip $msixFile (Join-Path $msixStage '*') -y | Out-Null
+        Check (Test-Path -LiteralPath $msixFile) 'synthetic MSIX package created'
+        $msixUrl = 'file:///' + ($msixFile -replace '\\', '/')
+
+        $msixTargetRoot = Join-Path $work 'chatgpt-msix-target'
+        $msixTarget = Join-Path $msixTargetRoot 'app'
+        New-FixtureApp $msixTarget 'ChatGPT.exe' '1.0.0'
+        New-Item -ItemType Directory -Force -Path (Join-Path $msixTarget 'resources') | Out-Null
+        Write-TextFile (Join-Path $msixTarget 'resources\owl-app.ini') `
+            ("[Owl]`r`nUserDataDirectoryName=Codex`r`nAppVersion=26.1218.51550`r`n")
+        Write-TextFile (Join-Path $msixTarget 'chrome.dll') 'OLD-CHROME'
+        Write-TextFile (Join-Path $msixTargetRoot 'ChatGPT-Portable.exe') 'PORTABLE-LAUNCHER-OUTSIDE-PAYLOAD'
+
+        $upgradeStore = Join-Path $chatgptFeeds 'windows-store-update-upgrade.json'
+        $upgradeRelease = Join-Path $chatgptFeeds 'windows-release-upgrade.json'
+        Write-TextFile $upgradeStore ('{"schemaVersion":1,"buildVersion":"26.1218.7000.0",' +
+            '"storeProductId":"9PLM9XGG6VKS","packageIdentity":"OpenAI.Codex","releaseVersion":"26.1218.60000"}')
+        Write-TextFile $upgradeRelease ('{"schemaVersion":1,"packageVersion":"26.1218.7000.0","packages":[' +
+            '{"architecture":"arm64","downloadUrl":"https://cdn.example.invalid/ChatGPT-arm64.msix"},' +
+            '{"architecture":"x64","downloadUrl":"' + $msixUrl + '"}]}')
+        $msixUpCfg = Join-Path $work 'chatgpt-msix-upgrade.ini'
+        Write-TextFile $msixUpCfg (@(
+            '[detect]'
+            'catalog=0'
+            'discover=0'
+            'roots='
+            ''
+            '[software.chatgpt]'
+            'name=ChatGPT'
+            ('path1=' + (Join-Path $msixTarget 'ChatGPT.exe'))
+            'versionSource=windows-store-msix'
+            ('versionUrl=file:///' + ($upgradeStore -replace '\\', '/'))
+            ('releaseFeedUrl=file:///' + ($upgradeRelease -replace '\\', '/'))
+            'architecture=x64'
+        ) -join "`r`n")
+
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $msixUpCfg)
+        $row = Get-Row $r.map 'chatgpt'
+        Check ($null -ne $row -and $row['LATEST'] -eq '26.1218.60000' -and $row['BUTTON'] -eq 'upgrade') `
+            ('ChatGPT portable fixture is offered the release upgrade: ' + $row['BUTTON'])
+        $r = Invoke-Cli @('--cli', 'software', 'upgrade', 'chatgpt', '--config', $msixUpCfg, '--no-backup')
+        Check ($r.exit -eq 0 -and $r.map['OK'] -eq '1') ('ChatGPT MSIX upgrade succeeds: ' + $r.map['ERROR'])
+        Check ($r.map['CURRENT_AFTER'] -eq '26.1218.60000') ('ChatGPT version refreshes after MSIX apply: ' + $r.map['CURRENT_AFTER'])
+        Check ($r.map['__raw'] -match 'MSIX') 'ChatGPT upgrade log identifies the MSIX layout'
+        Check ((Get-Content -LiteralPath (Join-Path $msixTarget 'ChatGPT.exe') -Raw) -eq 'MSIX-NEW-EXE') 'ChatGPT MSIX payload executable is applied'
+        Check ((Get-Content -LiteralPath (Join-Path $msixTarget 'chrome.dll') -Raw) -eq 'MSIX-NEW-CHROME') 'ChatGPT MSIX payload DLL is applied'
+        $msixOwl = Get-Content -LiteralPath (Join-Path $msixTarget 'resources\owl-app.ini') -Raw
+        Check ($msixOwl -match 'AppVersion=26\.1218\.60000') 'ChatGPT MSIX payload owl-app.ini is applied'
+        Check (-not (Test-Path -LiteralPath (Join-Path $msixTarget 'AppxManifest.xml'))) 'ChatGPT MSIX top-level manifest is not copied into the app directory'
+        Check (-not (Test-Path -LiteralPath (Join-Path $msixTarget 'resources.pri'))) 'ChatGPT MSIX top-level resources are not copied into the app directory'
+        Check (-not (Test-Path -LiteralPath (Join-Path $msixTarget 'app\ChatGPT.exe'))) 'ChatGPT MSIX payload folder is not nested under the app directory'
+        Check ((Get-Content -LiteralPath (Join-Path $msixTarget 'data\marker.txt') -Raw) -eq 'PRESERVE_DATA') 'ChatGPT user data in the app directory is preserved'
+        Check (-not (Test-Path -LiteralPath (Join-Path $msixTarget 'data\leak.txt'))) 'ChatGPT MSIX payload data folder does not overwrite user data'
+        Check ((Get-Content -LiteralPath (Join-Path $msixTarget 'version.dll') -Raw) -eq 'SHIM-ORIGINAL') 'ChatGPT existing portable shim is preserved'
+        Check ((Get-Content -LiteralPath (Join-Path $msixTarget 'portable.ini') -Raw) -eq 'PRESERVE_INI') 'ChatGPT existing portable.ini is preserved'
+        Check ((Get-Content -LiteralPath (Join-Path $msixTargetRoot 'ChatGPT-Portable.exe') -Raw) -eq 'PORTABLE-LAUNCHER-OUTSIDE-PAYLOAD') `
+            'ChatGPT portable launcher outside the payload folder is untouched'
+        $r = Invoke-Cli @('--cli', 'software', 'list', '--config', $msixUpCfg)
+        $row = Get-Row $r.map 'chatgpt'
+        Check ($null -ne $row -and $row['CURRENT'] -eq '26.1218.60000' -and $row['BUTTON'] -eq 'up-to-date') `
+            ('ChatGPT is up-to-date after the MSIX upgrade: ' + $row['CURRENT'] + ' -> ' + $row['BUTTON'])
+    }
+
+    # ------------------------------------------------------------------
     Write-Host "`n== catalogue: Clash Party / Xiaomi MiMo / ImFile / Koodo Reader / MoonBeam =="
     # ------------------------------------------------------------------
     $clashDir = Join-Path $work 'catalogue\Clash Party'

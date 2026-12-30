@@ -31,6 +31,13 @@ std::wstring ReplaceAll(std::wstring text, const std::wstring& from, const std::
     return out;
 }
 
+std::wstring TrimWhitespace(const std::wstring& text) {
+    size_t a = 0, b = text.size();
+    while (a < b && iswspace(text[a])) ++a;
+    while (b > a && iswspace(text[b - 1])) --b;
+    return text.substr(a, b - a);
+}
+
 // Decodes a JSON string body (the bytes between the quotes).
 std::string JsonUnescape(const std::string& json, size_t begin, size_t end) {
     std::string out;
@@ -106,41 +113,169 @@ bool JsonValueSpan(const std::string& json, size_t from, size_t to, const std::w
     return end > begin;
 }
 
-// Nested field access such as "platforms.win-x64.version".
-std::string JsonPathField(const std::string& json, const std::vector<std::wstring>& segments) {
-    size_t from = 0, to = json.size();
-    for (size_t i = 0; i < segments.size(); ++i) {
-        size_t begin = 0, end = 0;
-        if (!JsonValueSpan(json, from, to, segments[i], begin, end)) return std::string();
-        if (i + 1 == segments.size()) {
-            if (end <= begin + 1 || json[begin] != '"') return std::string();
-            return JsonUnescape(json, begin + 1, end - 1);
-        }
-        if (json[begin] != '{') return std::string();
-        from = begin + 1;
-        if (end <= from + 1) return std::string();
-        to = end - 1;
+std::string TrimJsonSelector(const std::string& text) {
+    size_t a = text.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return std::string();
+    size_t b = text.find_last_not_of(" \t\r\n");
+    return text.substr(a, b - a + 1);
+}
+
+// Returns the index just past the JSON string that starts at `pos`, or npos.
+size_t SkipJsonString(const std::string& json, size_t pos, size_t limit) {
+    if (pos >= limit || json[pos] != '"') return std::string::npos;
+    for (size_t i = pos + 1; i < limit; ++i) {
+        if (json[i] == '\\') { ++i; continue; }
+        if (json[i] == '"') return i + 1;
     }
-    return std::string();
+    return std::string::npos;
+}
+
+// Returns the index just past one JSON value (string, object, array or scalar).
+size_t SkipJsonValue(const std::string& json, size_t pos, size_t limit) {
+    while (pos < limit && isspace((unsigned char)json[pos])) ++pos;
+    if (pos >= limit) return std::string::npos;
+    if (json[pos] == '"') return SkipJsonString(json, pos, limit);
+    if (json[pos] == '{' || json[pos] == '[') {
+        int depth = 0;
+        for (size_t i = pos; i < limit; ++i) {
+            if (json[i] == '"') {
+                size_t after = SkipJsonString(json, i, limit);
+                if (after == std::string::npos) return std::string::npos;
+                i = after - 1;
+                continue;
+            }
+            if (json[i] == '{' || json[i] == '[') ++depth;
+            else if (json[i] == '}' || json[i] == ']') {
+                if (--depth == 0) return i + 1;
+            }
+        }
+        return std::string::npos;
+    }
+    size_t i = pos;
+    while (i < limit && json[i] != ',' && json[i] != '}' && json[i] != ']' &&
+           !isspace((unsigned char)json[i])) ++i;
+    return i > pos ? i : std::string::npos;
+}
+
+// One path step: an object key, optionally followed by an array selector.
+// Supported forms: "packages[architecture=x64].downloadUrl" and "items[0].url".
+struct JsonPathSegment {
+    std::wstring key;
+    std::wstring selector;
+    bool hasSelector = false;
+};
+
+bool ParseJsonFieldPath(const std::wstring& field, std::vector<JsonPathSegment>& out) {
+    size_t i = 0;
+    if (field.empty()) return false;
+    while (i < field.size()) {
+        size_t start = i;
+        while (i < field.size() && field[i] != L'.' && field[i] != L'[') ++i;
+        if (i == start) return false;
+        JsonPathSegment segment;
+        segment.key = field.substr(start, i - start);
+        if (i < field.size() && field[i] == L'[') {
+            size_t close = field.find(L']', i + 1);
+            if (close == std::wstring::npos) return false;
+            segment.selector = field.substr(i + 1, close - i - 1);
+            segment.hasSelector = true;
+            if (segment.selector.empty()) return false;
+            i = close + 1;
+        }
+        out.push_back(segment);
+        if (i == field.size()) break;
+        if (field[i] != L'.') return false;
+        ++i;
+        if (i == field.size()) return false;
+    }
+    return !out.empty();
+}
+
+// Selects one element from a JSON array (the region [from,to) excludes the brackets).
+// Numeric selectors are zero-based indexes; "key=value" matches a string field of
+// an object element (for example architecture=x64).
+bool SelectJsonArrayElement(const std::string& json, size_t from, size_t to,
+                            const std::wstring& selector, size_t& begin, size_t& end) {
+    std::string sel = TrimJsonSelector(W2U8(selector));
+    if (sel.empty()) return false;
+    bool numeric = true;
+    size_t wanted = 0;
+    for (char c : sel) {
+        if (c < '0' || c > '9') { numeric = false; break; }
+        if (wanted > 100000) return false;
+        wanted = wanted * 10 + (size_t)(c - '0');
+    }
+    std::string attr, expected;
+    if (!numeric) {
+        size_t eq = sel.find('=');
+        if (eq == std::string::npos) return false;
+        attr = TrimJsonSelector(sel.substr(0, eq));
+        expected = TrimJsonSelector(sel.substr(eq + 1));
+        if (attr.empty() || expected.empty()) return false;
+    }
+    std::wstring attrKey(attr.begin(), attr.end());
+    size_t pos = from;
+    size_t index = 0;
+    while (pos < to) {
+        while (pos < to && (isspace((unsigned char)json[pos]) || json[pos] == ',')) ++pos;
+        if (pos >= to) break;
+        size_t next = SkipJsonValue(json, pos, to);
+        if (next == std::string::npos || next <= pos) return false;
+        bool match = false;
+        if (numeric) {
+            match = index == wanted;
+        } else if (json[pos] == '{') {
+            size_t vb = 0, ve = 0;
+            if (JsonValueSpan(json, pos + 1, next - 1, attrKey, vb, ve) &&
+                json[vb] == '"' && ve > vb + 1) {
+                match = JsonUnescape(json, vb + 1, ve - 1) == expected;
+            }
+        }
+        if (match) { begin = pos; end = next; return true; }
+        ++index;
+        pos = next;
+    }
+    return false;
+}
+
+// Resolves object paths and array selectors; the final value must be a string.
+bool ResolveJsonPath(const std::string& json, size_t from, size_t to,
+                     const std::vector<JsonPathSegment>& segments, size_t index,
+                     std::string& out) {
+    if (from >= to || json[from] != '{') return false;
+    size_t begin = 0, end = 0;
+    const JsonPathSegment& segment = segments[index];
+    if (!JsonValueSpan(json, from + 1, to - 1, segment.key, begin, end)) return false;
+    if (index + 1 == segments.size()) {
+        if (segment.hasSelector || json[begin] != '"') return false;
+        out = JsonUnescape(json, begin + 1, end - 1);
+        return true;
+    }
+    if (segment.hasSelector) {
+        if (json[begin] != '[') return false;
+        size_t eb = 0, ee = 0;
+        if (!SelectJsonArrayElement(json, begin + 1, end - 1, segment.selector, eb, ee)) return false;
+        begin = eb;
+        end = ee;
+    }
+    return ResolveJsonPath(json, begin, end, segments, index + 1, out);
+}
+
+// Nested field access such as "platforms.win-x64.version" or
+// "packages[architecture=x64].downloadUrl".
+std::string JsonPathField(const std::string& json, const std::vector<JsonPathSegment>& segments) {
+    std::string out;
+    if (!ResolveJsonPath(json, 0, json.size(), segments, 0, out)) return std::string();
+    return out;
 }
 
 // Reads a field from a JSON body, falling back to YAML/plain "field: value" text.
 // Some update feeds (electron-updater yml) are not JSON but carry the same keys.
 // A dotted field name addresses a nested object (e.g. "platforms.win-x64.version").
 std::string TextFieldValue(const std::string& body, const std::wstring& field) {
-    if (field.find(L'.') != std::wstring::npos) {
-        std::vector<std::wstring> segments;
-        std::wstring current;
-        for (wchar_t c : field) {
-            if (c == L'.') {
-                if (!current.empty()) segments.push_back(current);
-                current.clear();
-            } else {
-                current.push_back(c);
-            }
-        }
-        if (!current.empty()) segments.push_back(current);
-        if (!segments.empty()) {
+    if (field.find(L'.') != std::wstring::npos || field.find(L'[') != std::wstring::npos) {
+        std::vector<JsonPathSegment> segments;
+        if (ParseJsonFieldPath(field, segments)) {
             std::string nested = JsonPathField(body, segments);
             if (!nested.empty()) return nested;
         }
@@ -419,6 +554,73 @@ bool ResolveLatestVersion(const SoftwareConfigEntry& entry, VersionFeedResult& o
         if (log) log(L"[版本] " + entry.name + L": " + bestVersion + L"（" + out.source + L"）");
         return true;
     }
+    case VersionSourceKind::WindowsStoreMsix: {
+        if (entry.versionUrl.empty() || entry.releaseFeedUrl.empty()) {
+            out.error = L"未配置 Windows 商店更新清单或 MSIX 发布清单地址";
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        // 1) The Store update manifest carries the release version the app reports
+        //    (owl-app.ini [Owl] AppVersion) and the package buildVersion it expects.
+        HttpTextResult store;
+        if (!HttpGetText(entry.versionUrl, store)) {
+            out.error = store.error.empty() ? L"商店更新清单请求失败" : store.error;
+            out.transient = HttpErrorIsTransient(store.errorCode) || HttpStatusIsTransient(store.status);
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        std::wstring releaseVersion = U82W(TextFieldValue(store.body, L"releaseVersion"));
+        std::wstring buildVersion = U82W(TextFieldValue(store.body, L"buildVersion"));
+        if (releaseVersion.empty() || buildVersion.empty()) {
+            out.error = L"商店更新清单缺少字段 releaseVersion 或 buildVersion";
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        if (!LooksLikeVersionToken(releaseVersion) || !LooksLikeVersionToken(buildVersion)) {
+            out.error = L"商店更新清单返回的版本号格式异常";
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        // 2) The official MSIX release manifest supplies the build and the package URL.
+        HttpTextResult feed;
+        if (!HttpGetText(entry.releaseFeedUrl, feed)) {
+            out.error = feed.error.empty() ? L"MSIX 发布清单请求失败" : feed.error;
+            out.transient = HttpErrorIsTransient(feed.errorCode) || HttpStatusIsTransient(feed.status);
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        std::wstring packageVersion = U82W(TextFieldValue(feed.body, L"packageVersion"));
+        if (packageVersion.empty()) {
+            out.error = L"MSIX 发布清单缺少字段 packageVersion";
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        if (packageVersion != buildVersion) {
+            out.error = L"商店更新清单 buildVersion " + buildVersion +
+                        L" 与 MSIX 发布清单 packageVersion " + packageVersion + L" 不一致";
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        std::wstring arch = TrimWhitespace(entry.architecture);
+        if (arch.empty()) arch = L"x64";
+        std::wstring selector = L"packages[architecture=" + arch + L"].downloadUrl";
+        std::wstring url = U82W(TextFieldValue(feed.body, selector));
+        if (url.empty()) {
+            out.error = L"MSIX 发布清单中未找到架构 " + arch + L" 的下载地址";
+            if (log) log(L"[版本] " + entry.name + L": " + out.error);
+            return false;
+        }
+        out.latest = releaseVersion;
+        out.downloadUrl = url;
+        out.tag = packageVersion;
+        out.source = L"Windows 商店 MSIX 发布源";
+        out.ok = true;
+        if (log) {
+            log(L"[版本] " + entry.name + L": " + releaseVersion + L"（软件包 " +
+                packageVersion + L"，" + arch + L"，" + out.source + L"）");
+        }
+        return true;
+    }
     }
     out.error = L"未知的版本来源类型";
     return false;
@@ -446,6 +648,9 @@ bool HasUpgradeSource(const SoftwareConfigEntry& e) {
         return !e.versionUrl.empty() && (!e.assetTemplate.empty() || !e.downloadUrl.empty());
     case VersionSourceKind::WebDownloadLinks:
         return !e.versionUrl.empty() && !e.assetTemplate.empty();
+    case VersionSourceKind::WindowsStoreMsix:
+        return !e.versionUrl.empty() && !e.releaseFeedUrl.empty() &&
+               !TrimWhitespace(e.architecture).empty();
     }
     return false;
 }
